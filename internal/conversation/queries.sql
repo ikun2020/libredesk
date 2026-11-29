@@ -1199,7 +1199,7 @@ ORDER BY m.created_at;
 
 -- name: get-messages
 SELECT
-   COUNT(*) OVER() AS total,
+   %s AS total,
    m.id,
    m.created_at,
    m.updated_at,
@@ -1248,6 +1248,7 @@ AND ($3::text[] IS NULL OR m.type::text = ANY($3))
 AND (m.meta IS NULL OR NOT COALESCE((m.meta->>'continuity_email')::boolean, false))
 AND (NOT $4::boolean OR NOT COALESCE((m.meta->>'is_csat')::boolean, false))
 AND ($5::boolean OR m.meta->>'recalled_at' IS NULL)
+%s
 ORDER BY m.created_at DESC, m.id DESC %s
 
 -- name: insert-message

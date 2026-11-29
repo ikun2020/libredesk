@@ -66,6 +66,7 @@ var (
 
 const (
 	conversationsListMaxPageSize = 500
+	widgetMessagesPageSize       = 30
 
 	automationNotifyEmailContent = `<p style="white-space: pre-line;">{{ .Message.Content }}</p>
 
@@ -157,12 +158,19 @@ type WidgetConversationView struct {
 	WorkingHoursUTCOffset *int        `json:"working_hours_utc_offset,omitempty"`
 }
 
-// WidgetConversationResponse represents the full conversation response for widget with messages
+// WidgetMessagePage contains public chat messages in newest-first order.
+type WidgetMessagePage struct {
+	Messages        []models.ChatMessage `json:"messages"`
+	HasMoreMessages bool                 `json:"has_more_messages"`
+	NextBeforeID    int                  `json:"next_before_id"`
+}
+
+// WidgetConversationResponse holds conversation details and the latest message page.
 type WidgetConversationResponse struct {
-	Conversation          models.ChatConversation `json:"conversation"`
-	Messages              []models.ChatMessage    `json:"messages"`
-	BusinessHoursID       *int                    `json:"business_hours_id,omitempty"`
-	WorkingHoursUTCOffset *int                    `json:"working_hours_utc_offset,omitempty"`
+	Conversation models.ChatConversation `json:"conversation"`
+	WidgetMessagePage
+	BusinessHoursID       *int `json:"business_hours_id,omitempty"`
+	WorkingHoursUTCOffset *int `json:"working_hours_utc_offset,omitempty"`
 }
 
 type slaStore interface {
@@ -2289,8 +2297,8 @@ func (m *Manager) BuildWidgetConversationView(conversation models.Conversation) 
 	return view, nil
 }
 
-// BuildWidgetConversationResponse builds the full conversation response for widget including messages
-func (m *Manager) BuildWidgetConversationResponse(conversation models.Conversation, includeMessages bool) (WidgetConversationResponse, error) {
+// BuildWidgetConversationResponse builds the initial conversation view for the widget.
+func (m *Manager) BuildWidgetConversationResponse(conversation models.Conversation) (WidgetConversationResponse, error) {
 	var resp = WidgetConversationResponse{}
 
 	chatConversation, err := m.GetChatConversation(conversation.UUID)
@@ -2299,60 +2307,77 @@ func (m *Manager) BuildWidgetConversationResponse(conversation models.Conversati
 	}
 	resp.Conversation = chatConversation
 
-	// Build messages if requested
-	if includeMessages {
-		private := false
-		// Fetch last 400 messages.
-		messages, _, err := m.GetConversationMessages(conversation.UUID, 1, 400, &private, []string{models.MessageIncoming, models.MessageOutgoing})
-		if err != nil {
-			m.lo.Error("error fetching conversation messages", "conversation_uuid", conversation.UUID, "error", err)
-			return resp, envelope.NewError(envelope.GeneralError, "Error fetching messages", nil)
-		}
-
-		m.ProcessCSATStatus(messages)
-
-		// Generate signed URLs for all attachments.
-		m.RenderMessagesArticleReferences(messages)
-		chatMessages := make([]models.ChatMessage, 0, len(messages))
-		for _, msg := range messages {
-			m.SignAvatarURL(&msg.Author.AvatarURL)
-			attachments := msg.Attachments
-			m.SignAttachmentURLs(attachments)
-			m.resolveEditedLiveChatImages(&msg)
-
-			// Strip agent email from widget responses.
-			author := msg.Author
-			if sender := proactiveSender(msg.Meta); sender != "" {
-				author.FirstName = sender
-				author.LastName = ""
-			}
-			author.Email = null.String{}
-
-			chatMessages = append(chatMessages, models.ChatMessage{
-				ID:               msg.ID,
-				UUID:             msg.UUID,
-				Status:           msg.Status,
-				CreatedAt:        msg.CreatedAt,
-				UpdatedAt:        msg.UpdatedAt,
-				EditedAt:         msg.EditedAt,
-				Content:          msg.Content,
-				TextContent:      msg.TextContent,
-				ContentType:      msg.ContentType,
-				ConversationUUID: msg.ConversationUUID,
-				Meta:             msg.Meta,
-				Author:           author,
-				Attachments:      attachments,
-			})
-		}
-		resp.Messages = chatMessages
+	resp.WidgetMessagePage, err = m.GetWidgetMessagePage(conversation.UUID, 0)
+	if err != nil {
+		return resp, err
 	}
 
-	// Calculate business hours info
-	businessHoursID, utcOffset := m.calculateBusinessHoursInfo(conversation)
-	resp.BusinessHoursID = businessHoursID
-	resp.WorkingHoursUTCOffset = utcOffset
-
+	resp.BusinessHoursID, resp.WorkingHoursUTCOffset = m.calculateBusinessHoursInfo(conversation)
 	return resp, nil
+}
+
+// GetWidgetMessagePage fetches the latest public messages, or the page strictly before a message in the same conversation.
+func (m *Manager) GetWidgetMessagePage(conversationUUID string, beforeID int) (WidgetMessagePage, error) {
+	const beforeMessage = `AND (m.created_at, m.id) < (
+		SELECT cursor_msg.created_at, cursor_msg.id FROM conversation_messages cursor_msg
+		WHERE cursor_msg.id = $7
+		AND cursor_msg.conversation_id = (SELECT id FROM conversations WHERE uuid = $1 LIMIT 1)
+		AND cursor_msg.private = $2
+		AND cursor_msg.type::text = ANY($3)
+		AND NOT COALESCE((cursor_msg.meta->>'continuity_email')::boolean, false)
+	)`
+	args := []any{conversationUUID, false, pq.StringArray{models.MessageIncoming, models.MessageOutgoing}, false, false, widgetMessagesPageSize + 1}
+	cursorCondition := ""
+	if beforeID > 0 {
+		// Keep a recalled message usable as a cursor if it was the last one the client saw.
+		cursorCondition = beforeMessage
+		args = append(args, beforeID)
+	}
+	query := fmt.Sprintf(m.q.GetMessages, "0", cursorCondition, "LIMIT $6")
+	var messages []models.Message
+	if err := m.db.Select(&messages, query, args...); err != nil {
+		m.lo.Error("error fetching widget conversation messages", "conversation_uuid", conversationUUID, "error", err)
+		return WidgetMessagePage{}, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+
+	var page WidgetMessagePage
+	if len(messages) > widgetMessagesPageSize {
+		messages = messages[:widgetMessagesPageSize]
+		page.HasMoreMessages = true
+		page.NextBeforeID = messages[len(messages)-1].ID
+	}
+	m.ProcessCSATStatus(messages)
+	m.RenderMessagesArticleReferences(messages)
+	page.Messages = make([]models.ChatMessage, 0, len(messages))
+	for _, msg := range messages {
+		m.SignAvatarURL(&msg.Author.AvatarURL)
+		m.SignAttachmentURLs(msg.Attachments)
+		m.resolveEditedLiveChatImages(&msg)
+
+		author := msg.Author
+		if sender := proactiveSender(msg.Meta); sender != "" {
+			author.FirstName = sender
+			author.LastName = ""
+		}
+		author.Email = null.String{}
+
+		page.Messages = append(page.Messages, models.ChatMessage{
+			ID:               msg.ID,
+			UUID:             msg.UUID,
+			Status:           msg.Status,
+			CreatedAt:        msg.CreatedAt,
+			UpdatedAt:        msg.UpdatedAt,
+			EditedAt:         msg.EditedAt,
+			Content:          msg.Content,
+			TextContent:      msg.TextContent,
+			ContentType:      msg.ContentType,
+			ConversationUUID: msg.ConversationUUID,
+			Meta:             msg.Meta,
+			Author:           author,
+			Attachments:      msg.Attachments,
+		})
+	}
+	return page, nil
 }
 
 // calculateBusinessHoursInfo calculates business hours ID and UTC offset for a conversation

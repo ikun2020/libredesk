@@ -7,7 +7,8 @@
     <div
       class="flex-1 min-h-0 overflow-y-auto [overflow-anchor:none] scrollbar-thin scrollbar-track-transparent scrollbar-thumb-muted-foreground/30 hover:scrollbar-thumb-muted-foreground/50"
       ref="messagesContainer"
-      @scroll="handleScroll"
+      @scroll="handleMessageScroll"
+      @load.capture="restoreHistoryPosition"
     >
       <div ref="contentEl" class="p-4 flex flex-col gap-4">
         <!-- Chat Intro -->
@@ -24,9 +25,20 @@
           :pending="proactive.pending"
         />
 
+        <button
+          v-if="chatStore.hasOlderMessages"
+          type="button"
+          class="self-center rounded-md px-3 py-1 text-xs text-muted-foreground hover:bg-muted disabled:opacity-60"
+          :disabled="loadingOlder"
+          @click="loadOlder"
+        >
+          {{ t(olderMessagesLabel) }}
+        </button>
+
         <!-- Messages -->
         <TransitionGroup
           :key="chatStore.currentConversation?.uuid"
+          :css="!loadingOlder"
           tag="div"
           enter-active-class="animate-slide-in"
           class="flex flex-col"
@@ -230,6 +242,14 @@ const unreadMessages = computed(() =>
   chatStore.getCurrentConversationMessages.filter((message) => unreadMessageUUIDs.value.has(message.uuid)).length
 )
 const currentConversationUUID = ref('')
+let historyAnchor = null
+const olderRequest = ref(null)
+const loadingOlder = computed(() => olderRequest.value?.uuid === currentConversationUUID.value)
+const olderLoadFailed = ref(false)
+const olderMessagesLabel = computed(() => {
+  if (loadingOlder.value) return 'globals.terms.loading'
+  return olderLoadFailed.value ? 'globals.terms.tryAgain' : 'globals.terms.loadMore'
+})
 const quotedTextState = ref({})
 const { t } = useI18n()
 
@@ -237,6 +257,7 @@ const { hasUserScrolled, scrollToBottom, scrollToOffset, handleScroll } = useSti
   messagesContainer,
   contentEl,
   {
+    skipAutoScroll: () => loadingOlder.value,
     onArriveBottom: () => {
       unreadMessageUUIDs.value.clear()
     }
@@ -327,9 +348,75 @@ const handleCSATSubmitted = ({ message_uuid, rating, feedback }) => {
 }
 
 const handleScrollToBottom = () => {
+  historyAnchor = null
   hasUserScrolled.value = false
   scrollToBottom()
 }
+
+const loadOlder = async () => {
+  if (loadingOlder.value || isLoadingConversation.value || !chatStore.hasOlderMessages) return
+  olderRequest.value = { uuid: currentConversationUUID.value }
+  const request = olderRequest.value
+  hasUserScrolled.value = true
+  try {
+    const loaded = await chatStore.loadOlderMessages()
+    if (olderRequest.value === request) olderLoadFailed.value = loaded === false
+    await nextTick()
+  } finally {
+    if (olderRequest.value === request) olderRequest.value = null
+  }
+}
+
+const handleMessageScroll = () => {
+  handleScroll()
+  const container = messagesContainer.value
+  if (historyAnchor && container?.scrollTop !== historyAnchor.scrollTop) historyAnchor = null
+  if (widgetStore.isOpen && hasUserScrolled.value && container?.scrollTop <= 48 && !olderLoadFailed.value) {
+    void loadOlder()
+  }
+}
+
+// Older image previews can gain height after their rows have been inserted.
+const restoreHistoryPosition = () => {
+  if (!historyAnchor) return
+  const { row, offset, scrollTop } = historyAnchor
+  const container = messagesContainer.value
+  if (!hasUserScrolled.value || container?.scrollTop !== scrollTop || !container.contains(row)) {
+    historyAnchor = null
+    return
+  }
+  const delta = row.getBoundingClientRect().top - container.getBoundingClientRect().top - offset
+  if (Math.abs(delta) >= 0.5) {
+    scrollToOffset(scrollTop + delta)
+    historyAnchor.scrollTop = container.scrollTop
+  }
+}
+
+// Measure the visible row immediately before Vue inserts the older messages.
+watch(
+  [() => chatStore.getCurrentConversationMessages[0]?.uuid, () => chatStore.hasOlderMessages],
+  async ([newFirst], [previousFirst]) => {
+    const container = messagesContainer.value
+    const uuid = chatStore.currentConversation?.uuid
+    if (!loadingOlder.value || !container?.clientHeight || !newFirst || !previousFirst ||
+      uuid !== currentConversationUUID.value) return
+
+    const top = container.getBoundingClientRect().top
+    const anchor = [...container.querySelectorAll('[data-message-uuid]')].find(
+      (row) => row.getBoundingClientRect().bottom > top
+    )
+    if (!anchor) return
+    const offset = anchor.getBoundingClientRect().top - top
+    await nextTick()
+    if (container !== messagesContainer.value || uuid !== chatStore.currentConversation?.uuid) return
+    if (!hasUserScrolled.value) {
+      scrollToBottom()
+    } else if (container.contains(anchor)) {
+      historyAnchor = { row: anchor, offset, scrollTop: container.scrollTop }
+      restoreHistoryPosition()
+    }
+  }
+)
 
 // Debounced version for tab-switch and widget-open triggers only.
 // New message and conversation switch call the store function directly.
@@ -351,14 +438,19 @@ watch(visibility, (state) => {
 watch(
   () => chatStore.currentConversation?.uuid,
   (newUUID) => {
-    if (!newUUID || currentConversationUUID.value === newUUID) return
-    currentConversationUUID.value = newUUID
+    if (currentConversationUUID.value === newUUID) return
+    currentConversationUUID.value = newUUID || ''
+    historyAnchor = null
+    olderRequest.value = null
+    olderLoadFailed.value = false
     unreadMessageUUIDs.value.clear()
     hasUserScrolled.value = false
+    if (!newUUID) return
     nextTick(() => {
+      const container = messagesContainer.value
+      if (!container || newUUID !== chatStore.currentConversation?.uuid) return
       const id = chatStore.previewUnreadUUID
       chatStore.previewUnreadUUID = null
-      const container = messagesContainer.value
       const target = id && contentEl.value?.querySelector(`[data-message-uuid="${id}"]`)
       const offset = target
         ? target.getBoundingClientRect().top -
@@ -379,19 +471,22 @@ watch(
 
 // New message arrival - update last seen for agent messages, increment unread if user scrolled up, force-stick for own messages.
 watch(
-  () => chatStore.getCurrentConversationMessages.length,
-  (newLen, oldLen) => {
-    if (oldLen === 0 && newLen > 0) {
+  [() => chatStore.currentConversation?.uuid, () => chatStore.getCurrentConversationMessages],
+  ([uuid, messages], [previousUUID, previousMessages]) => {
+    if (uuid !== previousUUID) return
+    const newMessage = messages.at(-1)
+    if (!newMessage) return
+    if (!previousMessages.length) {
       hasUserScrolled.value = false
       nextTick(scrollToBottom)
       return
     }
-    if (!oldLen || !widgetStore.isOpen) return
-    if (newLen <= oldLen) return
-    const newMessage = chatStore.getCurrentConversationLastMessage
+    if (!widgetStore.isOpen || previousMessages.some((message) => message.uuid === newMessage.uuid)) return
     const isOwnMessage =
       newMessage.author?.type === 'contact' || newMessage.author?.type === 'visitor'
 
+    // A sent message replacing its optimistic bubble doesn't change the reader's position.
+    if (isOwnMessage && messages.length <= previousMessages.length) return
     if (!isOwnMessage && !document.hidden) {
       chatStore.updateCurrentConversationLastSeen()
     }

@@ -170,7 +170,7 @@ const initChatConversation = async (messageText, files = []) => {
     proactive.pending === sourceDelivery
   ) {
     chatStore.setCurrentConversation(conversation)
-    chatStore.replaceMessages(messages)
+    chatStore.replaceMessages(messages, data)
   }
   if (proactive.pending === sourceDelivery) proactive.replied()
 }

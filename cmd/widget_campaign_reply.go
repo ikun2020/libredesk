@@ -140,11 +140,18 @@ func handleWidgetCampaignReply(r *fastglue.Request, req chatInitReq, inbox imode
 	if hasPending {
 		app.conversation.BroadcastConversationUpdate(conversation.UUID, map[string]any{"contact": conversation.Contact})
 	}
-	resp, err := buildConversationResponseWithBusinessHours(app, conversation)
+	resp, err := app.conversation.BuildWidgetConversationResponse(conversation)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	response := map[string]any{"conversation": resp.Conversation, "messages": resp.Messages, "business_hours_id": resp.BusinessHoursID, "working_hours_utc_offset": resp.WorkingHoursUTCOffset}
+	response := map[string]any{
+		"conversation":             resp.Conversation,
+		"messages":                 resp.Messages,
+		"has_more_messages":        resp.HasMoreMessages,
+		"next_before_id":           resp.NextBeforeID,
+		"business_hours_id":        resp.BusinessHoursID,
+		"working_hours_utc_offset": resp.WorkingHoursUTCOffset,
+	}
 	if sessionToken != "" {
 		response["session_token"] = sessionToken
 		response["user"] = map[string]any{"user_id": contact.ID, "is_visitor": visitor, "first_name": contact.FirstName, "last_name": contact.LastName}

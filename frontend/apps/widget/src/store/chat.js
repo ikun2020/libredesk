@@ -20,9 +20,12 @@ export const useChatStore = defineStore('chat', () => {
   const messageCache = reactive(new MessageCache(50))
   const isLoadingConversations = ref(false)
   const isLoadingConversation = ref(false)
+  const history = ref({ beforeID: 0, pages: 1, loading: false })
+  const hasOlderMessages = computed(() => history.value.beforeID > 0)
   const messageCacheVersion = ref(0)
   const conversationPreviewUpdates = new WeakMap()
   let messageUpdateVersion = 0
+  let conversationLoadVersion = 0
 
   const getCurrentConversationMessages = computed(() => {
     messageCacheVersion.value // Force reactivity tracking
@@ -84,6 +87,7 @@ export const useChatStore = defineStore('chat', () => {
 
   const addMessageToConversation = (conversationUUID, message) => {
     messageCache.addMessage(conversationUUID, message)
+    messageUpdateVersion++
     messageCacheVersion.value++ // Trigger reactivity
     const shouldIncrementUnread = ['agent', 'ai_assistant'].includes(message.author?.type)
     updateConversationListLastMessage(conversationUUID, message, shouldIncrementUnread)
@@ -176,34 +180,53 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  // Discard a response that may predate a live edit or recall received while it was loading.
-  const fetchAfterMessageUpdates = async (request) => {
+  // Retry a snapshot that raced a live message, edit, or recall.
+  const fetchAfterMessageUpdates = async (request, isCurrent = () => true) => {
     const token = userStore.userSessionToken
     let response, version
     do {
       version = messageUpdateVersion
       response = await request()
-      if (token !== userStore.userSessionToken) return null
+      if (!isCurrent() || token !== userStore.userSessionToken) return null
     } while (version !== messageUpdateVersion)
     return response
   }
 
   const loadConversation = async (conversationUUID, force = false, silent = false) => {
     if (!conversationUUID) return false
+    if (silent && isLoadingConversation.value) return true
 
     if (currentConversation.value?.uuid === conversationUUID && !force) {
       return true
     }
 
+    const version = ++conversationLoadVersion
+    const token = userStore.userSessionToken
+    const isCurrent = () => version === conversationLoadVersion && token === userStore.userSessionToken
     try {
       if (!silent) isLoadingConversation.value = true
-      const resp = await fetchAfterMessageUpdates(() => api.getChatConversation(conversationUUID))
-      if (!resp) return false
-      const conversation = resp.data.data.conversation
-      conversation.business_hours_id = resp.data.data.business_hours_id
-      conversation.working_hours_utc_offset = resp.data.data.working_hours_utc_offset
+      const snapshot = await fetchAfterMessageUpdates(async () => {
+        const { data: { data } } = await api.getChatConversation(conversationUUID)
+        const messages = [...data.messages]
+        let boundary = data
+        let pages = 1
+        // On reconnect, refresh the pages already loaded so missed edits and recalls are reflected.
+        while (silent && isCurrent() && currentConversation.value?.uuid === conversationUUID &&
+          pages < history.value.pages && boundary.has_more_messages && boundary.next_before_id) {
+          const response = await api.getOlderChatMessages(conversationUUID, boundary.next_before_id)
+          boundary = response.data.data
+          messages.push(...boundary.messages)
+          pages++
+        }
+        return { data, messages, boundary, pages }
+      }, isCurrent)
+      if (!snapshot || !isCurrent()) return false
+      const { data, messages, boundary, pages } = snapshot
+      const conversation = data.conversation
+      conversation.business_hours_id = data.business_hours_id
+      conversation.working_hours_utc_offset = data.working_hours_utc_offset
       setCurrentConversation(conversation)
-      replaceMessages(resp.data.data.messages)
+      replaceMessages(messages, boundary, pages)
       const listItem = conversations.value?.find(({ uuid }) => uuid === conversationUUID)
       if (listItem && conversation.last_message) {
         listItem.last_message = conversation.last_message
@@ -212,26 +235,55 @@ export const useChatStore = defineStore('chat', () => {
       console.error('Error fetching conversation:', error)
       return false
     } finally {
-      isLoadingConversation.value = false
+      if (version === conversationLoadVersion) isLoadingConversation.value = false
     }
     return true
   }
 
-  const replaceMessages = (newMessages) => {
+  const replaceMessages = (newMessages, boundary = {}, pages = 1) => {
     const convId = currentConversation.value?.uuid
     if (!convId) return
     if (Array.isArray(newMessages)) {
       messageCache.purgeConversation(convId)
       messageCache.addMessages(convId, newMessages, 1, 1)
+      history.value = {
+        beforeID: boundary.has_more_messages ? boundary.next_before_id : 0,
+        pages,
+        loading: false
+      }
     }
     messageCacheVersion.value++ // Trigger reactivity
   }
 
   const clearMessages = () => {
-    const convId = currentConversation.value?.uuid
-    if (!convId) return
-    messageCache.addMessages(convId, [], 1, 1)
-    messageCacheVersion.value++ // Trigger reactivity
+    replaceMessages([])
+  }
+
+  const loadOlderMessages = async () => {
+    const conversationUUID = currentConversation.value?.uuid
+    const page = history.value
+    if (!conversationUUID || !page.beforeID || page.loading || isLoadingConversation.value) return null
+
+    const beforeID = page.beforeID
+    page.loading = true
+    try {
+      const response = await fetchAfterMessageUpdates(
+        () => api.getOlderChatMessages(conversationUUID, beforeID),
+        () => history.value === page
+      )
+      if (!response || history.value !== page) return null
+      const { messages, has_more_messages, next_before_id } = response.data.data
+      page.pages++
+      page.beforeID = has_more_messages ? next_before_id : 0
+      messageCache.addMessages(conversationUUID, messages, page.pages, page.pages)
+      messageCacheVersion.value++
+      return true
+    } catch (error) {
+      console.error('Error fetching older messages:', error)
+      return false
+    } finally {
+      page.loading = false
+    }
   }
 
   const setTypingStatus = (conversationUUID, status) => {
@@ -254,18 +306,17 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   const setCurrentConversation = (conversation) => {
-    if (conversation === null) {
-      conversation = {}
-    }
-    if (!conversation) {
-      clearMessages()
+    conversationLoadVersion++
+    isLoadingConversation.value = false
+    if (conversation?.uuid !== currentConversation.value?.uuid) {
+      history.value = { beforeID: 0, pages: 1, loading: false }
     }
     isTyping.value = false
     if (typingTimeout) {
       clearTimeout(typingTimeout)
       typingTimeout = null
     }
-    currentConversation.value = conversation
+    currentConversation.value = conversation || {}
   }
 
   const fetchConversations = async (force = false, silent = false) => {
@@ -347,6 +398,7 @@ export const useChatStore = defineStore('chat', () => {
 
     getCurrentConversationMessages,
     getCurrentConversationLastMessage,
+    hasOlderMessages,
     hasConversations,
     getConversations,
     supportSyncConversation,
@@ -362,6 +414,7 @@ export const useChatStore = defineStore('chat', () => {
     setCurrentConversation,
     fetchConversations,
     loadConversation,
+    loadOlderMessages,
     updateCurrentConversationLastSeen,
     updateConversationListLastMessage,
     updateCurrentConversation,

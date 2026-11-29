@@ -1314,7 +1314,7 @@ func (c *Manager) generateMessagesQuery(baseQuery string, qArgs []interface{}, p
 	qArgs = append(qArgs, pageSize, offset)
 
 	// Include LIMIT and OFFSET in the SQL query
-	sqlQuery := fmt.Sprintf(baseQuery, fmt.Sprintf("LIMIT $%d OFFSET $%d", len(qArgs)-1, len(qArgs)))
+	sqlQuery := fmt.Sprintf(baseQuery, "COUNT(*) OVER()", "", fmt.Sprintf("LIMIT $%d OFFSET $%d", len(qArgs)-1, len(qArgs)))
 	return sqlQuery, pageSize, qArgs, nil
 }
 

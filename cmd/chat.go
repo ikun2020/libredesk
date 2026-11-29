@@ -78,11 +78,6 @@ type Claims struct {
 	jwt.RegisteredClaims
 }
 
-type conversationResp struct {
-	Conversation cmodels.ChatConversation `json:"conversation"`
-	Messages     []cmodels.ChatMessage    `json:"messages"`
-}
-
 type customAttributeWidget struct {
 	ID       int      `json:"id"`
 	Values   []string `json:"values"`
@@ -118,13 +113,6 @@ type chatSettingsResponse struct {
 	DefaultBusinessHoursID int                           `json:"default_business_hours_id,omitempty"`
 	WorkingHoursUTCOffset  *int                          `json:"working_hours_utc_offset,omitempty"`
 	CustomAttributes       map[int]customAttributeWidget `json:"custom_attributes,omitempty"`
-}
-
-// conversationResponseWithBusinessHours includes business hours info for the widget
-type conversationResponseWithBusinessHours struct {
-	conversationResp
-	BusinessHoursID       *int `json:"business_hours_id,omitempty"`
-	WorkingHoursUTCOffset *int `json:"working_hours_utc_offset,omitempty"`
 }
 
 // handleGetChatLauncherSettings returns the live chat launcher settings for the widget.
@@ -349,7 +337,7 @@ func handleChatInit(r *fastglue.Request) error {
 	}
 
 	// Build response with conversation and messages and add business hours info.
-	resp, err := buildConversationResponseWithBusinessHours(app, conversation)
+	resp, err := app.conversation.BuildWidgetConversationResponse(conversation)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
@@ -357,6 +345,8 @@ func handleChatInit(r *fastglue.Request) error {
 	response := map[string]any{
 		"conversation":             resp.Conversation,
 		"messages":                 resp.Messages,
+		"has_more_messages":        resp.HasMoreMessages,
+		"next_before_id":           resp.NextBeforeID,
 		"business_hours_id":        resp.BusinessHoursID,
 		"working_hours_utc_offset": resp.WorkingHoursUTCOffset,
 	}
@@ -566,12 +556,32 @@ func handleChatGetConversation(r *fastglue.Request) error {
 	}
 
 	// Build conversation response with messages and attachments.
-	resp, err := buildConversationResponseWithBusinessHours(app, conversation)
+	resp, err := app.conversation.BuildWidgetConversationResponse(conversation)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
 
 	return r.SendEnvelope(resp)
+}
+
+// handleChatGetOlderMessages fetches the next older page in an authenticated widget conversation.
+func handleChatGetOlderMessages(r *fastglue.Request) error {
+	app := r.Context.(*App)
+	conversationUUID := r.RequestCtx.UserValue("uuid").(string)
+	beforeID, err := strconv.Atoi(string(r.RequestCtx.QueryArgs().Peek("before_id")))
+	if err != nil || beforeID <= 0 {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "before_id must be a positive integer", nil, envelope.InputError)
+	}
+	_, conversation, err := getContactConversation(r, conversationUUID)
+	if err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+	page, err := app.conversation.GetWidgetMessagePage(conversation.UUID, beforeID)
+	if err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+	r.RequestCtx.Response.Header.Set("Cache-Control", "private, no-store")
+	return r.SendEnvelope(page)
 }
 
 // handleGetConversations fetches all chat conversations for a widget user
@@ -994,25 +1004,6 @@ func checkConversationPermissions(app *App, config livechat.Config, isVisitor bo
 	}
 
 	return nil
-}
-
-// buildConversationResponseWithBusinessHours builds conversation response with business hours info
-func buildConversationResponseWithBusinessHours(app *App, conversation cmodels.Conversation) (conversationResponseWithBusinessHours, error) {
-	widgetResp, err := app.conversation.BuildWidgetConversationResponse(conversation, true)
-	if err != nil {
-		return conversationResponseWithBusinessHours{}, err
-	}
-
-	resp := conversationResponseWithBusinessHours{
-		conversationResp: conversationResp{
-			Conversation: widgetResp.Conversation,
-			Messages:     widgetResp.Messages,
-		},
-		BusinessHoursID:       widgetResp.BusinessHoursID,
-		WorkingHoursUTCOffset: widgetResp.WorkingHoursUTCOffset,
-	}
-
-	return resp, nil
 }
 
 // resolveUserFromClaims resolves the actual user from JWT claims,

@@ -193,7 +193,7 @@ const handlePreChatFormSubmit = async ({ formData, message }) => {
 
     chatStore.addConversationToList(conversation)
     chatStore.setCurrentConversation(conversation)
-    chatStore.replaceMessages(messages)
+    chatStore.replaceMessages(messages, data)
 
     preChatFormSubmitted.value = true
     chatStore.preChatDraft = {}

@@ -220,6 +220,8 @@ const initChatConversation = (data, files = []) => {
 }
 const getChatConversations = () => http.get('/api/v1/widget/chat/conversations')
 const getChatConversation = (uuid) => http.get(`/api/v1/widget/chat/conversations/${uuid}`)
+const getOlderChatMessages = (uuid, beforeID) =>
+  http.get(`/api/v1/widget/chat/conversations/${uuid}/messages`, { params: { before_id: beforeID } })
 const downloadTranscript = (uuid) =>
   http.get(`/api/v1/widget/chat/conversations/${uuid}/transcript`, { responseType: 'blob' })
 const getHelp = (locale, fallbackLocale) =>
@@ -268,6 +270,7 @@ export default {
   initChatConversation,
   getChatConversations,
   getChatConversation,
+  getOlderChatMessages,
   downloadTranscript,
   getHelp,
   searchHelp,

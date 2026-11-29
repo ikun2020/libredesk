@@ -199,7 +199,7 @@ describe('first-message attachments', () => {
       user,
       true
     )
-    expect(chat.replaceMessages).toHaveBeenCalledWith(response().data.data.messages)
+    expect(chat.replaceMessages).toHaveBeenCalledWith(response().data.data.messages, response().data.data)
     expect(chat.currentConversation.uuid).toBe('created-conversation')
     expect(host.querySelector('textarea').value).toBe('Keep this text until I send it')
     expect(chat.drafts.new).toBeUndefined()

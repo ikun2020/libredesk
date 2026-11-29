@@ -6,7 +6,7 @@ import { useChatStore } from './chat.js'
 import { useUserStore } from './user.js'
 
 vi.mock('@widget/api/index.js', () => ({
-  default: { getChatConversation: vi.fn() },
+  default: { getChatConversation: vi.fn(), getOlderChatMessages: vi.fn() },
   setApiSessionToken: vi.fn()
 }))
 
@@ -21,6 +21,9 @@ const message = (uuid, created_at) => ({
 })
 const conversationResponse = (messages) => ({
   data: { data: { conversation: { uuid: conversationUUID }, messages } }
+})
+const messagePage = (messages, nextBeforeID = 0) => ({
+  messages, has_more_messages: nextBeforeID > 0, next_before_id: nextBeforeID
 })
 
 let chat, original, latest
@@ -113,4 +116,63 @@ test('clears cached history when all messages were recalled while disconnected',
 
   expect(await chat.loadConversation(conversationUUID, true, true)).toBe(true)
   expect(chat.getCurrentConversationMessages).toEqual([])
+})
+
+test('opens with one page and loads older messages in order without duplicates', async () => {
+  const recent = Array.from({ length: 30 }, (_, index) => ({ ...latest, uuid: `recent-${index}`, id: index + 2 }))
+  const response = conversationResponse(recent.toReversed())
+  Object.assign(response.data.data, messagePage(recent.toReversed(), 2))
+  api.getChatConversation.mockResolvedValueOnce(response)
+
+  await chat.loadConversation(conversationUUID, true)
+  expect(chat.getCurrentConversationMessages).toHaveLength(30)
+  expect(api.getOlderChatMessages).not.toHaveBeenCalled()
+  expect(chat.hasOlderMessages).toBe(true)
+
+  let resolvePage
+  api.getOlderChatMessages.mockImplementationOnce(() => new Promise((resolve) => { resolvePage = resolve }))
+  const loading = chat.loadOlderMessages()
+  await chat.loadOlderMessages()
+  expect(api.getOlderChatMessages).toHaveBeenCalledExactlyOnceWith(conversationUUID, 2)
+  resolvePage({ data: { data: messagePage([recent[0], { ...original, id: 1 }]) } })
+  await loading
+
+  expect(chat.getCurrentConversationMessages.map(({ id }) => id)).toEqual(
+    Array.from({ length: 31 }, (_, index) => index + 1)
+  )
+  expect(chat.hasOlderMessages).toBe(false)
+})
+
+test('discards an older page if the contact changes while it is loading', async () => {
+  chat.replaceMessages([latest], messagePage([latest], 2))
+  let resolvePage
+  api.getOlderChatMessages.mockImplementationOnce(() => new Promise((resolve) => { resolvePage = resolve }))
+  const loading = chat.loadOlderMessages()
+
+  chat.setCurrentConversation(null)
+  useUserStore().setSessionToken('other-session')
+  chat.setCurrentConversation({ uuid: 'other-conversation' })
+  chat.replaceMessages([])
+  resolvePage({ data: { data: messagePage([original], 1) } })
+  await loading
+
+  expect(chat.getCurrentConversationMessages).toEqual([])
+  expect(chat.hasOlderMessages).toBe(false)
+  expect(chat.messageCache.hasMessage(conversationUUID, original.uuid)).toBe(false)
+})
+
+test('refreshes already visible older pages to remove messages recalled while disconnected', async () => {
+  chat.replaceMessages([latest], messagePage([latest], 3))
+  api.getOlderChatMessages.mockResolvedValueOnce({ data: { data: messagePage([original], 1) } })
+  await chat.loadOlderMessages()
+  const kept = { ...original, uuid: 'still-visible' }
+  const response = conversationResponse([latest])
+  Object.assign(response.data.data, messagePage([latest], 3))
+  api.getChatConversation.mockResolvedValueOnce(response)
+  api.getOlderChatMessages.mockResolvedValueOnce({ data: { data: messagePage([kept]) } })
+
+  await chat.loadConversation(conversationUUID, true, true)
+
+  expect(chat.getCurrentConversationMessages).toEqual([kept, latest])
+  expect(chat.hasOlderMessages).toBe(false)
 })
