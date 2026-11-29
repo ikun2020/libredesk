@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/abhinavxd/libredesk/internal/attachment"
 	bhmodels "github.com/abhinavxd/libredesk/internal/business_hours/models"
@@ -41,6 +42,7 @@ const (
 	minSessionTTL                   = 1 * time.Hour
 	maxChatMessageLength            = 10000
 	maxChatSubjectLength            = 255
+	maxWidgetUserAgentLength        = 1024
 	maxEmailLength                  = 254
 	maxNameLength                   = 128
 	maxExternalUserIDLength         = 128
@@ -179,13 +181,21 @@ func handleGetChatSettings(r *fastglue.Request) error {
 	return r.SendEnvelope(response)
 }
 
+func widgetUserAgent(r *fastglue.Request) string {
+	ua := strings.TrimSpace(string(r.RequestCtx.Request.Header.UserAgent()))
+	if len(ua) > maxWidgetUserAgentLength || !utf8.ValidString(ua) || strings.ContainsRune(ua, 0) {
+		return ""
+	}
+	return ua
+}
+
 // handleChatInit initializes a new chat session.
 func handleChatInit(r *fastglue.Request) error {
 	var (
 		app               = r.Context.(*App)
 		req               = chatInitReq{}
 		clientIP          = httputil.ClientIP(r.RequestCtx, app.clientIPHeader)
-		userAgent         = string(r.RequestCtx.Request.Header.Peek("User-Agent"))
+		userAgent         = widgetUserAgent(r)
 		contactID         int
 		isVisitor         bool
 		newSessionToken   string
@@ -670,7 +680,7 @@ func handleChatSendMessage(r *fastglue.Request) error {
 		ContentType:      cmodels.ContentTypeText,
 		Private:          false,
 	}
-	if message, err = app.conversation.ProcessIncomingLiveChatMessage(message); err != nil {
+	if message, err = app.conversation.ProcessIncomingLiveChatMessage(message, widgetUserAgent(r)); err != nil {
 		app.lo.Error("error processing incoming message", "conversation_uuid", conversationUUID, "error", err)
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, app.i18n.T("globals.messages.errorSendingMessage"), nil, envelope.GeneralError)
 	}
@@ -802,7 +812,7 @@ func handleWidgetMediaUpload(r *fastglue.Request) error {
 	}
 
 	// Process the incoming message with attachment.
-	if message, err = app.conversation.ProcessIncomingLiveChatMessage(message); err != nil {
+	if message, err = app.conversation.ProcessIncomingLiveChatMessage(message, widgetUserAgent(r)); err != nil {
 		app.lo.Error("error processing incoming message with attachment", "error", err)
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, app.i18n.T("globals.messages.errorSendingMessage"), nil, envelope.GeneralError)
 	}

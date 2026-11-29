@@ -150,6 +150,76 @@ func TestCanReadConversationUsesCurrentAssignment(t *testing.T) {
 	}
 }
 
+func TestLiveChatUpdatesSendingDeviceAndKeepsOtherMetadata(t *testing.T) {
+	db := testutil.NewDB(t, "livechat_device")
+	lo := logf.New(logf.Opts{})
+	hub := ws.NewHub(&lo, nil)
+	m := &Manager{lo: &lo, i18n: testutil.NewI18n(t), wsHub: hub}
+	if err := dbutil.ScanSQLFile("queries.sql", &m.q, db, efs); err != nil {
+		t.Fatal(err)
+	}
+	var contactID, inboxID int
+	if err := db.Get(&contactID, `INSERT INTO users (type, first_name) VALUES ('contact', 'Customer') RETURNING id`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Get(&inboxID, `INSERT INTO inboxes (name, channel) VALUES ('Chat', 'livechat') RETURNING id`); err != nil {
+		t.Fatal(err)
+	}
+	var uuid string
+	if err := db.Get(&uuid, `INSERT INTO conversations (contact_id, inbox_id, status_id, meta)
+		VALUES ($1, $2, (SELECT id FROM conversation_statuses LIMIT 1), '{"user_agent":"Windows", "ip":"203.0.113.2"}')
+		RETURNING uuid`, contactID, inboxID); err != nil {
+		t.Fatal(err)
+	}
+	client := &ws.Client{Send: make(chan wsmodels.WSMessage, 2)}
+	hub.SubscribeOpenConv(client, uuid)
+	checkUpdate := func(wantAgent string) {
+		t.Helper()
+		select {
+		case update := <-client.Send:
+			var payload struct {
+				Type string `json:"type"`
+				Data struct {
+					UUID       string            `json:"uuid"`
+					LastSeenAt string            `json:"contact_last_seen_at"`
+					Meta       map[string]string `json:"meta"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(update.Data, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Type != wsmodels.MessageTypeConversationUpdate || payload.Data.UUID != uuid || payload.Data.LastSeenAt == "" {
+				t.Fatalf("unexpected conversation update: %s", update.Data)
+			}
+			if payload.Data.Meta["user_agent"] != wantAgent {
+				t.Fatalf("unexpected device update: %v", payload.Data.Meta)
+			}
+		default:
+			t.Fatal("missing conversation update")
+		}
+	}
+	const android = "Mozilla/5.0 (Linux; Android 15) Chrome/130.0.0.0 Mobile Safari/537.36"
+	if err := m.updateConversationContactLastSeen(uuid, android); err != nil {
+		t.Fatal(err)
+	}
+	checkUpdate(android)
+	if err := m.UpdateConversationContactLastSeen(uuid); err != nil {
+		t.Fatal(err)
+	}
+	checkUpdate("")
+
+	var saved struct {
+		UserAgent string `db:"user_agent"`
+		IP        string `db:"ip"`
+	}
+	if err := db.Get(&saved, `SELECT meta->>'user_agent' AS user_agent, meta->>'ip' AS ip FROM conversations WHERE uuid = $1`, uuid); err != nil {
+		t.Fatal(err)
+	}
+	if saved.UserAgent != android || saved.IP != "203.0.113.2" {
+		t.Fatalf("unexpected saved metadata: %+v", saved)
+	}
+}
+
 func TestPreviousConversationsRespectAccessBeforeLimit(t *testing.T) {
 	db := testutil.NewDB(t, "previous_access")
 	lo := logf.New(logf.Opts{})

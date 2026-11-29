@@ -703,10 +703,14 @@ func (c *Manager) MarkAsUnread(uuid string, userID int) (models.ConversationRead
 	return state, nil
 }
 
-// UpdateContactLastSeen updates the last seen timestamp of the contact in the conversation.
+// UpdateConversationContactLastSeen marks the conversation as seen without changing the sending device.
 func (c *Manager) UpdateConversationContactLastSeen(uuid string) error {
+	return c.updateConversationContactLastSeen(uuid, "")
+}
+
+func (c *Manager) updateConversationContactLastSeen(uuid, userAgent string) error {
 	var lastSeenAt time.Time
-	if err := c.q.UpdateConversationContactLastSeen.Get(&lastSeenAt, uuid); err != nil {
+	if err := c.q.UpdateConversationContactLastSeen.Get(&lastSeenAt, uuid, userAgent); err != nil {
 		if err == sql.ErrNoRows {
 			return nil
 		}
@@ -714,8 +718,11 @@ func (c *Manager) UpdateConversationContactLastSeen(uuid string) error {
 		return envelope.NewError(envelope.GeneralError, c.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
 
-	// Broadcast the property update to all subscribers.
-	c.BroadcastConversationUpdate(uuid, map[string]any{"contact_last_seen_at": lastSeenAt.Format(time.RFC3339Nano)})
+	update := map[string]any{"contact_last_seen_at": lastSeenAt.Format(time.RFC3339Nano)}
+	if userAgent != "" {
+		update["meta"] = map[string]any{"user_agent": userAgent}
+	}
+	c.BroadcastConversationUpdate(uuid, update)
 	return nil
 }
 

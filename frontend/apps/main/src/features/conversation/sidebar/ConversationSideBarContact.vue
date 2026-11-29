@@ -162,6 +162,7 @@ import { useEmitter } from '@/composables/useEmitter'
 import { EMITTER_EVENTS } from '@/constants/emitterEvents.js'
 import { useConversationStore } from '@/stores/conversation'
 import { useUserStore } from '@/stores/user'
+import { formatUserAgent } from '@/utils/user-agent.js'
 import { useI18n } from 'vue-i18n'
 import api from '@/api'
 const conversationStore = useConversationStore()
@@ -193,16 +194,7 @@ const isVerified = computed(
   () => isLivechat.value && conversation.value?.contact?.type !== 'visitor'
 )
 
-const parsedUA = computed(() => {
-  const ua = conversation.value?.meta?.user_agent
-  if (!ua) return ''
-  const browser = ua.match(/(Chrome|Firefox|Safari|Edge|Opera|MSIE|Trident)[/\s](\d+)/i)
-  const os = ua.match(/(Windows|Mac OS X|Linux|Android|iOS|iPhone|iPad)[\s/]?([0-9._]*)/i)
-  const parts = []
-  if (browser) parts.push(browser[1] + ' ' + browser[2])
-  if (os) parts.push(os[1].replace('_', ' '))
-  return parts.length > 0 ? parts.join(' / ') : ua.substring(0, 60)
-})
+const parsedUA = computed(() => formatUserAgent(conversation.value?.meta?.user_agent))
 
 const contextLinks = ref([])
 const loadingAppId = ref(null)

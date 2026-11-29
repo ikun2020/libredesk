@@ -632,7 +632,12 @@ SELECT EXISTS (SELECT 1 FROM assignee), EXISTS (SELECT 1 FROM claimed);
 -- name: update-conversation-contact-last-seen
 UPDATE conversations
 SET contact_last_seen_at = NOW(),
-updated_at = NOW()
+    updated_at = NOW(),
+    meta = CASE
+        WHEN $2::text <> '' AND meta->>'user_agent' IS DISTINCT FROM $2::text
+        THEN COALESCE(meta, '{}'::jsonb) || jsonb_build_object('user_agent', $2::text)
+        ELSE meta
+    END
 WHERE uuid = $1
 RETURNING contact_last_seen_at;
 

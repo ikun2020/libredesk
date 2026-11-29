@@ -1200,15 +1200,15 @@ func (m *Manager) InsertLiveChatMessage(msg models.Message) (models.Message, err
 }
 
 // ProcessIncomingLiveChatMessage handles incoming messages in existing live chats.
-func (m *Manager) ProcessIncomingLiveChatMessage(msg models.Message) (models.Message, error) {
+func (m *Manager) ProcessIncomingLiveChatMessage(msg models.Message, userAgent string) (models.Message, error) {
 	var err error
 	if msg, err = m.InsertLiveChatMessage(msg); err != nil {
 		return models.Message{}, err
 	}
 
-	// Advance contact_last_seen_at.
-	if err := m.UpdateConversationContactLastSeen(msg.ConversationUUID); err != nil {
-		m.lo.Error("error updating contact last seen after livechat message", "conversation_uuid", msg.ConversationUUID, "error", err)
+	// Use the device that sent this message. Read receipts can come from other open devices.
+	if err := m.updateConversationContactLastSeen(msg.ConversationUUID, userAgent); err != nil {
+		m.lo.Error("error updating contact activity after livechat message", "conversation_uuid", msg.ConversationUUID, "error", err)
 	}
 
 	// Process post-message hooks (automation rules, webhooks, SLA, etc.).
