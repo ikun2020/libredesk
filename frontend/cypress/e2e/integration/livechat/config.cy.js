@@ -274,7 +274,7 @@ describe('Live chat widget config applied end to end', () => {
     cy.then(() => cy.openWidget(inbox))
     cy.widgetBody().contains(startText).click()
     // The message only renders against a live conversation.
-    cy.then(() => cy.widgetSend(`Expectation probe ${Date.now()}`))
+    cy.then(() => cy.widgetSend(`Reply time question ${Date.now()}`))
     cy.widgetBody().contains('We usually reply in 5 minutes', { timeout: 20000 }).should('be.visible')
     cy.then(() => cy.setDefaultBusinessHours(''))
   })

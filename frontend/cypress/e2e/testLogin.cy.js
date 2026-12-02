@@ -3,12 +3,12 @@
 describe('Login Component', () => {
     beforeEach(() => {
         // Mock the API response for OIDC providers
-        cy.intercept('GET', '**/api/v1/config', {
+        cy.intercept({ method: 'GET', pathname: '/api/v1/config' }, {
             statusCode: 200,
             body: {
                 data: {
                     "app.favicon_url": "http://localhost:9000/favicon.ico",
-                    "app.lang": "en",
+                    "app.lang": "en-US",
                     "app.logo_url": "http://localhost:9000/logo.png",
                     "app.site_name": "libredesk",
                     "app.sso_providers": [

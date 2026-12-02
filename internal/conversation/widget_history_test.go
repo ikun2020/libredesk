@@ -86,6 +86,14 @@ func TestWidgetMessagePage(t *testing.T) {
 
 	first := getPage(conv.UUID, 0)
 	checkPage(first, 71, 42, true, false)
+	// The single-message query also reads the author whose last name is NULL.
+	message, err := m.GetMessage(first.Messages[0].UUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if message.Author.FirstName != "Customer" || message.Author.LastName != "" {
+		t.Fatalf("unexpected author: %#v", message.Author)
+	}
 	if _, err := db.Exec(`UPDATE conversation_messages SET meta = '{"recalled_at":"2026-11-02T10:01:00Z"}' WHERE id = $1`, first.NextBeforeID); err != nil {
 		t.Fatal(err)
 	}

@@ -238,10 +238,12 @@
           type="button"
           variant="outline"
           class="reply-box-clear h-8 px-3 max-md:h-11"
+          :aria-label="t('replyBox.clearMessage')"
           :disabled="!canClearMessage"
           @click="clearMessage"
         >
-          {{ t('replyBox.clearMessage') }}
+          <Eraser class="reply-box-clear-icon hidden size-4" aria-hidden="true" />
+          <span class="reply-box-clear-label">{{ t('replyBox.clearMessage') }}</span>
         </Button>
       </template>
     </ReplyBoxMenuBar>
@@ -263,7 +265,7 @@ import { ref, computed, nextTick, onMounted, watch, useId } from 'vue'
 import { useDebounceFn, useMediaQuery } from '@vueuse/core'
 import { EMITTER_EVENTS } from '@main/constants/emitterEvents.js'
 import { MACRO_CONTEXT } from '@main/constants/conversation'
-import { Maximize2, Minimize2, Minus, X } from 'lucide-vue-next'
+import { Eraser, Maximize2, Minimize2, Minus, X } from 'lucide-vue-next'
 import Editor from '@main/components/editor/ConversationEditor.vue'
 import { hasInlineImage, hasPendingInlineUpload } from '@main/composables/useInlineImageUpload'
 import { useConversationStore } from '@main/stores/conversation'
@@ -651,7 +653,7 @@ defineExpose({ focus })
 @media (pointer: coarse) {
   .reply-box-content-inline {
     /* Leave room for the conversation header and recent messages above the composer. */
-    max-height: min(20rem, calc(var(--visual-viewport-height, 100dvh) - 8rem));
+    max-height: min(20rem, calc(var(--visual-viewport-height, 100dvh) - 11rem));
   }
 
   .reply-box-content-inline .reply-box-header {
@@ -666,6 +668,21 @@ defineExpose({ focus })
 
   .reply-box-content-inline :deep(.tiptap.ProseMirror) {
     min-height: 3rem;
+  }
+}
+
+@media (pointer: coarse) and (max-width: 28rem) {
+  .reply-box-content-inline .reply-box-clear {
+    width: 2.75rem;
+    padding: 0;
+  }
+
+  .reply-box-content-inline .reply-box-clear-icon {
+    display: block;
+  }
+
+  .reply-box-content-inline .reply-box-clear-label {
+    display: none;
   }
 }
 </style>

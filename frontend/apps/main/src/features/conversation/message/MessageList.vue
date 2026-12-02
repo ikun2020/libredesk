@@ -1,7 +1,7 @@
 <template>
   <div class="flex flex-col relative h-full">
     <div ref="threadEl" class="flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]" @scroll="handleScroll">
-      <div ref="contentEl" class="min-h-full px-4 pb-10 relative">
+      <div ref="contentEl" class="history-content min-h-full px-4 pb-10 relative">
         <MessagesSkeleton :count="10" v-if="conversationStore.messages.loading" />
 
         <TransitionGroup
@@ -356,6 +356,11 @@ const fillShortThread = () => {
   ) loadMore()
 }
 
+watch(threadHeight, (height) => {
+  // The keyboard can shrink the viewport while a long thread's content size stays the same.
+  if (height > 0 && readReady.value && !hasUserScrolled.value && !loadingOlder.value) scrollToBottom()
+}, { flush: 'post' })
+
 watch([threadHeight, readReady, () => conversationStore.messages.fetchingLatest], fillShortThread, { flush: 'post' })
 
 const messageRows = computed(() => {
@@ -377,6 +382,12 @@ const messageRows = computed(() => {
 </script>
 
 <style scoped>
+@media (pointer: coarse) {
+  .history-content {
+    padding-bottom: 0.5rem;
+  }
+}
+
 /* Highlight via an opacity-faded overlay, not the element's own background, to avoid a text repaint flicker when it ends. */
 .highlight-mention {
   position: relative;
