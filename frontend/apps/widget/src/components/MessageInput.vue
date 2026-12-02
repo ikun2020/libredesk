@@ -175,21 +175,23 @@ const initChatConversation = async (messageText, files = []) => {
   if (proactive.pending === sourceDelivery) proactive.replied()
 }
 
-const sendMessageToConversation = async (messageText, tempMessageID) => {
-  const messageResp = await api.sendChatMessage(chatStore.currentConversation.uuid, {
+const sendMessageToConversation = async (conversationUUID, messageText, tempMessageID) => {
+  const sourceDrafts = chatStore.drafts
+  const messageResp = await api.sendChatMessage(conversationUUID, {
     message: messageText
   })
 
+  if (chatStore.drafts !== sourceDrafts) return
   if (tempMessageID && messageResp.data.data) {
     chatStore.replaceMessage(
-      chatStore.currentConversation.uuid,
+      conversationUUID,
       tempMessageID,
       messageResp.data.data
     )
   }
   if (messageResp.data.data) {
     chatStore.updateConversationListLastMessage(
-      chatStore.currentConversation.uuid,
+      conversationUUID,
       messageResp.data.data
     )
   }
@@ -205,15 +207,17 @@ const sendMessage = async () => {
   // Convert text to HTML.
   const messageText = newMessage.value.trim()
   const sourceDrafts = chatStore.drafts
+  const sourceDraftKey = draftKey.value
+  const conversationUUID = chatStore.currentConversation?.uuid
 
   // Clear input field immediately
   newMessage.value = ''
 
   // Add pending message before API call so we can remove it on failure.
   let tempMessageID = null
-  if (chatStore.currentConversation?.uuid) {
+  if (conversationUUID) {
     tempMessageID = chatStore.addPendingMessage(
-      chatStore.currentConversation.uuid,
+      conversationUUID,
       messageText,
       userStore.isVisitor ? 'visitor' : 'contact',
       userStore.userID
@@ -221,21 +225,21 @@ const sendMessage = async () => {
   }
   try {
     isSending.value = true
-    if (!chatStore.currentConversation?.uuid) {
+    if (!conversationUUID) {
       await initChatConversation(messageText)
     } else {
-      await sendMessageToConversation(messageText, tempMessageID)
+      await sendMessageToConversation(conversationUUID, messageText, tempMessageID)
     }
     emit('error', '')
   } catch (error) {
     if (chatStore.drafts !== sourceDrafts) return
     // Remove failed message if we have a temp ID.
     if (tempMessageID) {
-      chatStore.removeMessage(chatStore.currentConversation.uuid, tempMessageID)
+      chatStore.removeMessage(conversationUUID, tempMessageID)
     }
 
-    newMessage.value = messageText
-    emit('error', handleHTTPError(error).message)
+    sourceDrafts[sourceDraftKey] = messageText
+    if (draftKey.value === sourceDraftKey) emit('error', handleHTTPError(error).message)
   } finally {
     isSending.value = false
     focusTextarea()
@@ -270,6 +274,7 @@ const handleFileUpload = async (files) => {
 
   const selectedFiles = Array.from(files)
   const conversationUUID = chatStore.currentConversation?.uuid
+  const sourceDrafts = chatStore.drafts
   isUploading.value = true
   stopTyping()
   emit('error', '')
@@ -296,7 +301,7 @@ const handleFileUpload = async (files) => {
     }
 
     const resp = await api.uploadMedia(conversationUUID, selectedFiles)
-
+    if (sourceDrafts !== chatStore.drafts) return
     if (tempMessageID && resp.data.data) {
       chatStore.replaceMessage(conversationUUID, tempMessageID, resp.data.data)
     }
@@ -304,6 +309,7 @@ const handleFileUpload = async (files) => {
       chatStore.updateConversationListLastMessage(conversationUUID, resp.data.data)
     }
   } catch (error) {
+    if (sourceDrafts !== chatStore.drafts) return
     // Remove failed upload message
     if (tempMessageID) {
       chatStore.removeMessage(conversationUUID, tempMessageID)

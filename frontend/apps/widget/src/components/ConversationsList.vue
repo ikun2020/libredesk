@@ -19,7 +19,7 @@
         type="button"
         variant="ghost"
         class="h-auto w-full justify-start whitespace-normal rounded-none p-4 border-b border-border text-left font-normal"
-        @click="openConversation(conversation.uuid)"
+        @click="widgetStore.navigateToChat(conversation.uuid)"
       >
         <div class="flex w-full min-w-0 items-center gap-3">
           <Avatar class="size-10 flex-shrink-0">
@@ -104,14 +104,6 @@ function getAvatarFallback(conversation) {
     return getInitial(widgetStore.config.brand_name)
   }
   return getInitial(author?.first_name)
-}
-
-async function openConversation(conversationUUID) {
-  widgetStore.navigateToChat()
-  const success = await chatStore.loadConversation(conversationUUID)
-  if (!success) {
-    widgetStore.navigateToMessages()
-  }
 }
 
 onMounted(() => {

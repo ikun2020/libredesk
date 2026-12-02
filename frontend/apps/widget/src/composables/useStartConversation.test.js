@@ -33,7 +33,7 @@ test('verified user can continue the latest ongoing thread even when creating ne
   expect(action.canOpenConversation.value).toBe(true)
   expect(action.ongoingConversation.value.uuid).toBe('current')
   await action.openConversation()
-  expect(load).toHaveBeenCalledExactlyOnceWith('current')
+  expect(load).toHaveBeenCalledExactlyOnceWith('current', false)
   expect(widget.isChatView).toBe(true)
   expect(chat.drafts.current).toBe(draft)
 })

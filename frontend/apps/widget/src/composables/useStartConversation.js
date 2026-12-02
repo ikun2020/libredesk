@@ -25,12 +25,9 @@ export function useStartConversation () {
     )
   })
 
-  const openConversation = async () => {
+  const openConversation = () => {
     if (ongoingConversation.value) {
-      if (await chatStore.loadConversation(ongoingConversation.value.uuid)) {
-        widgetStore.navigateToChat()
-      }
-      return
+      return widgetStore.navigateToChat(ongoingConversation.value.uuid)
     }
     chatStore.setCurrentConversation(null)
     chatStore.clearMessages()

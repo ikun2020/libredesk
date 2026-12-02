@@ -73,12 +73,13 @@ export function registerStores(stores) {
 function handleSessionExpired() {
   if (!_stores) return
   const { userStore, chatStore, widgetStore } = _stores
+  const signed = userStore.isSupportSync || hasPendingSupportSyncIdentity()
   userStore.clearSessionToken()
   clearVisitorToken()
   postToParent({ type: 'CLEAR_SESSION_TOKEN' })
-  chatStore.setCurrentConversation(null)
-  chatStore.conversations = null
+  chatStore.resetSession()
   widgetStore.closeWidget()
+  _stores.onSessionExpired?.(signed)
 }
 
 // Saves session token and user metadata from a server response.

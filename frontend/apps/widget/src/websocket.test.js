@@ -2,7 +2,8 @@
 import { describe, test, expect, beforeEach, vi } from 'vitest'
 import { playNotificationSound } from '@shared-ui/composables/useNotificationSound.js'
 
-const chatStore = { addMessageToConversation: vi.fn(), applyMessageUpdate: vi.fn(), currentConversation: null }
+const chatStore = { addMessageToConversation: vi.fn(), applyMessageUpdate: vi.fn(), currentConversation: null,
+  fetchConversations: vi.fn(), loadConversation: vi.fn() }
 const widgetStore = {
   setConnectionFailed: vi.fn(),
   setConnecting: vi.fn(),
@@ -114,6 +115,29 @@ describe('Widget websocket client', () => {
       'convo-1',
       expect.objectContaining({ content: 'hello' })
     )
+  })
+
+  test('closing an identity discards late frames and its outstanding reconnect sync', async () => {
+    const client = connected()
+    const old = sockets[0]
+    let finishList
+    chatStore.fetchConversations.mockImplementationOnce(() => new Promise(resolve => { finishList = resolve }))
+    const syncing = client.syncMissedMessages()
+    client.close()
+    old.emit('message', newMessageFrame('private reply'))
+    client.init('next-account', 'inbox-uuid')
+    chatStore.currentConversation = { uuid: 'new-conversation' }
+    try {
+      finishList(false)
+      await syncing
+      vi.advanceTimersByTime(3000)
+      expect(chatStore.addMessageToConversation).not.toHaveBeenCalled()
+      expect(chatStore.loadConversation).not.toHaveBeenCalled()
+      expect(chatStore.fetchConversations).toHaveBeenCalledTimes(1)
+    } finally {
+      chatStore.currentConversation = null
+      client.close()
+    }
   })
 
   test('edits and recalls do not go through new-message notifications', () => {

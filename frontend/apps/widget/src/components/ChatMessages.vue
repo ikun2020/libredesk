@@ -1,9 +1,5 @@
 <template>
   <div class="flex flex-col relative flex-1 min-h-0">
-    <!-- Loading conversation overlay -->
-    <div v-if="isLoadingConversation" class="absolute inset-0 bg-background z-10" role="status">
-      <Spinner size="md" :text="$t('globals.terms.loading')" absolute />
-    </div>
     <div
       class="flex-1 min-h-0 overflow-y-auto [overflow-anchor:none] scrollbar-thin scrollbar-track-transparent scrollbar-thumb-muted-foreground/30 hover:scrollbar-thumb-muted-foreground/50"
       ref="messagesContainer"
@@ -214,7 +210,6 @@ import PreChatForm from './PreChatForm.vue'
 import ReplyButtons from './ReplyButtons.vue'
 import CitedMessageContent from './CitedMessageContent.vue'
 import { TypingIndicator } from '@shared-ui/components/TypingIndicator'
-import { Spinner } from '@shared-ui/components/ui/spinner'
 import { containsQuoteMarkers } from '@shared-ui/utils/quotedContent.js'
 import { useStickyScroll } from '@shared-ui/composables'
 

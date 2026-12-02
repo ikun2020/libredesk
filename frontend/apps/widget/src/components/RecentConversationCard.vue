@@ -6,7 +6,7 @@
       <button
         type="button"
         class="block w-full rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        @click="continueConversation"
+        @click="widgetStore.navigateToChat(conversation.uuid)"
       >
         <CardContent class="p-4">
           <div class="flex items-start justify-between">
@@ -45,7 +45,6 @@ import { ArrowRight } from 'lucide-vue-next'
 import { Card, CardContent } from '@shared-ui/components/ui/card'
 import UnreadCountBadge from '@widget/components/UnreadCountBadge.vue'
 import { getRelativeTime } from '@shared-ui/utils/datetime.js'
-import { useChatStore } from '@widget/store/chat.js'
 import { useWidgetStore } from '@widget/store/widget.js'
 import { lastMessagePreview } from '@widget/utils/messagePreview.js'
 import { useI18n } from 'vue-i18n'
@@ -57,7 +56,6 @@ const props = defineProps({
   }
 })
 
-const chatStore = useChatStore()
 const widgetStore = useWidgetStore()
 const { t } = useI18n()
 
@@ -70,8 +68,4 @@ const authorDisplayName = computed(() => {
   return author.first_name || t('globals.terms.someone')
 })
 
-const continueConversation = async () => {
-  widgetStore.navigateToChat()
-  await chatStore.loadConversation(props.conversation.uuid)
-}
 </script>

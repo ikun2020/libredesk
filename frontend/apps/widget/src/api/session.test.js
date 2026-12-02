@@ -27,8 +27,9 @@ beforeEach(async () => {
   client = await import('./index.js')
   stores = {
     userStore: { clearSessionToken: vi.fn() },
-    chatStore: { drafts: { thread: 'unsent text' }, conversations: [{ uuid: 'thread' }], setCurrentConversation: vi.fn() },
-    widgetStore: { closeWidget: vi.fn() }
+    chatStore: { resetSession: vi.fn() },
+    widgetStore: { closeWidget: vi.fn() },
+    onSessionExpired: vi.fn()
   }
   client.registerStores(stores)
   client.setApiSessionToken('private-session')
@@ -45,7 +46,8 @@ test.each(['', 'lite'])('embedded widgets retain their existing expiry behavior 
   await expect(client.default.getAuthMe()).rejects.toBeDefined()
   expect(stores.userStore.clearSessionToken).toHaveBeenCalledOnce()
   expect(stores.widgetStore.closeWidget).toHaveBeenCalledOnce()
-  expect(stores.chatStore.conversations).toBeNull()
+  expect(stores.chatStore.resetSession).toHaveBeenCalledOnce()
+  expect(stores.onSessionExpired).toHaveBeenCalledWith(false)
 })
 
 test('errors returned to callers cannot include the JWT request or bearer headers', async () => {
@@ -71,6 +73,7 @@ test('a pending identity only travels to its supported paths and is redacted on 
   expect(failure.config.headers['X-Libredesk-Pending-Identity']).toBeUndefined()
   expect(JSON.stringify(failure.toJSON())).not.toContain('sealed-private-identity')
   expect(stores.userStore.clearSessionToken).toHaveBeenCalledOnce()
+  expect(stores.onSessionExpired).toHaveBeenCalledWith(true)
 })
 
 test('installing a first signed session clears pending state without posting credentials to the host', () => {

@@ -285,6 +285,8 @@ export class WidgetWebSocketClient {
   }
 
   async syncMissedMessages (attempt = 0) {
+    if (this.manualClose) return
+    const token = this.token
     const now = Date.now()
     if (attempt === 0 && now - this.lastSyncAt < 2000) return
     this.lastSyncAt = now
@@ -292,13 +294,14 @@ export class WidgetWebSocketClient {
 
     const chatStore = useChatStore()
     const conversationsOk = await chatStore.fetchConversations(true, true)
+    if (this.manualClose || this.token !== token) return
     const currentConversationUUID = chatStore.currentConversation?.uuid
     let conversationOk = true
     if (currentConversationUUID) {
       conversationOk = await chatStore.loadConversation(currentConversationUUID, true, true)
     }
 
-    if ((!conversationsOk || !conversationOk) && attempt < SYNC_MAX_RETRIES) {
+    if (!this.manualClose && this.token === token && (!conversationsOk || !conversationOk) && attempt < SYNC_MAX_RETRIES) {
       this.syncRetryTimer = setTimeout(() => this.syncMissedMessages(attempt + 1), SYNC_RETRY_DELAY_MS)
     }
   }
@@ -332,6 +335,8 @@ export class WidgetWebSocketClient {
 
   close () {
     this.manualClose = true
+    this.token = null
+    this.wsInitiated = false
     this.clearPing()
     clearTimeout(this.syncRetryTimer)
     this.syncRetryTimer = null
@@ -347,9 +352,9 @@ export class WidgetWebSocketClient {
     widgetStore.setConnectionFailed(false)
     widgetStore.setConnecting(false)
     widgetStore.setConnected(false)
-    if (this.socket) {
-      this.socket.close()
-    }
+    const socket = this.socket
+    this.socket = null
+    socket?.close()
   }
 }
 

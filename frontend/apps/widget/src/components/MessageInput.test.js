@@ -108,6 +108,29 @@ afterEach(() => {
   host?.remove()
 })
 
+it.each([false, true])('settles a pending reply only for the sending account and conversation (reset=%s)', async reset => {
+  const pending = deferred()
+  api.sendChatMessage.mockReturnValue(pending.promise)
+  chat.currentConversation = { uuid: 'original' }
+  chat.drafts = { original: 'Sending' }
+  await mount()
+  host.querySelector('[aria-label="globals.messages.send"]').click()
+  await settle()
+  expect(api.sendChatMessage).toHaveBeenCalledExactlyOnceWith('original', { message: 'Sending' })
+  if (reset) chat.drafts = {}
+  chat.currentConversation = { uuid: 'other' }
+  const sent = { uuid: 'sent-to-original' }
+  pending.resolve({ data: { data: sent } })
+  await settle()
+  if (reset) {
+    expect(chat.replaceMessage).not.toHaveBeenCalled()
+    expect(chat.updateConversationListLastMessage).not.toHaveBeenCalled()
+  } else {
+    expect(chat.replaceMessage).toHaveBeenCalledExactlyOnceWith('original', 'pending-file', sent)
+    expect(chat.updateConversationListLastMessage).toHaveBeenCalledExactlyOnceWith('original', sent)
+  }
+})
+
 it('keeps the signed session private when the first message is an attachment', async () => {
   const result = response()
   result.data.data.identity_provider = 'support-sync'

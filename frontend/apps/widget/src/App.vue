@@ -7,13 +7,20 @@
     @touchstart.once="initAudioContext"
   >
     <div class="widget-container">
-      <MainLayout />
+      <MainLayout v-if="historyState === 'ready'" />
+      <div v-else class="flex h-full flex-col">
+        <header class="relative flex h-14 shrink-0 items-center justify-center border-b px-12">
+          <span class="truncate font-semibold">{{ widgetStore.config.brand_name || $t('globals.terms.message', 2) }}</span>
+          <CloseWidgetButton class="absolute right-2" />
+        </header>
+        <ConversationLoading :failed="historyState === 'error'" @retry="retryPanelLoad" />
+      </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, watch, getCurrentInstance } from 'vue'
+import { computed, onMounted, ref, watch, getCurrentInstance } from 'vue'
 import { useWidgetStore } from './store/widget.js'
 import { useChatStore } from '@widget/store/chat.js'
 import { useUserStore } from './store/user.js'
@@ -25,6 +32,8 @@ import { useUnreadCount } from './composables/useUnreadCount.js'
 import { initAudioContext } from '@shared-ui/composables/useNotificationSound.js'
 import { hexToHSL, getContrastingHSL } from '@shared-ui/utils/color.js'
 import MainLayout from '@widget/layouts/MainLayout.vue'
+import CloseWidgetButton from '@widget/components/CloseWidgetButton.vue'
+import ConversationLoading from '@widget/components/ConversationLoading.vue'
 import { useHelpStore } from '@widget/store/help.js'
 import { useI18n } from 'vue-i18n'
 import { useProactiveStore } from '@widget/store/proactive.js'
@@ -40,7 +49,7 @@ const { locale, setLocaleMessage } = useI18n()
 useReplyPreviews()
 
 // Register stores for the global 401 response interceptor.
-registerStores({ userStore, chatStore, widgetStore })
+registerStores({ userStore, chatStore, widgetStore, onSessionExpired })
 
 // Initialize unread count tracking and sending to parent window.
 useUnreadCount()
@@ -75,35 +84,106 @@ onMounted(() => {
   window.parent.postMessage({ type: 'VUE_APP_READY', visitorProfileProtocol: 1, supportSyncIdentityProtocol: 1 }, '*')
 })
 
-const signalWidgetLoaded = () => {
+const signalWidgetLoaded = (identityReady = true) => {
   window.parent.postMessage(
     {
       type: 'WIDGET_LOADED',
-      campaigns: widgetStore.config.has_campaigns,
+      campaigns: identityReady && widgetStore.config.has_campaigns,
       campaignDelay: widgetStore.config.campaign_delay_seconds || 0
     },
     '*'
   )
-  if (widgetStore.config.help?.help_center_id) void help.load()
+  if (identityReady && widgetStore.config.help?.help_center_id) void help.load()
 }
 
-const fetchInitialConversations = async () => {
-  const success = await chatStore.fetchConversations()
-  if (!success) return false
+const historyState = ref('ready')
+let historyRequest = 0
+let requestedConversation = ''
+let visitorSessionToVerify = ''
+
+function resetInitialHistory() {
+  historyRequest++
+  requestedConversation = ''
+  visitorSessionToVerify = ''
+  historyState.value = 'ready'
+}
+
+function onSessionExpired(signed) {
+  if (!isPanelIntegration(new URLSearchParams(window.location.search))) return
+  identityRequest++
+  resetInitialHistory()
+  help.reset()
+  proactive.reset()
+  // The signed parent will authenticate again. An expired guest can reopen Home.
+  if (signed) historyState.value = 'identifying'
+  else signalWidgetLoaded()
+}
+
+function isPanelIntegration(params) {
+  return ['lite', 'support-sync'].includes(params.get('integration'))
+}
+
+function highlightUnread() {
+  const seen = new Date(chatStore.currentConversation.contact_last_seen_at)
+  chatStore.previewUnreadUUID = chatStore.getCurrentConversationMessages.find(message =>
+    ['agent', 'ai_assistant'].includes(message.author?.type) && new Date(message.created_at) > seen
+  )?.uuid || null
+}
+
+const fetchInitialConversations = async (request, panel = false) => {
+  if (!await chatStore.fetchConversations() || request !== historyRequest) return false
   const ongoing = chatStore.supportSyncConversation
-  let loaded = false
-  if (chatStore.hasConversations) {
-    try {
-      loaded = await chatStore.loadConversation((ongoing ?? chatStore.getConversations[0]).uuid)
-    } catch { /* non-blocking */ }
-  }
   const audience = userStore.isVisitor ? widgetStore.config?.visitors : widgetStore.config?.users
-  const directToConversation =
-    audience?.direct_to_conversation ?? widgetStore.config?.direct_to_conversation
-  if (ongoing ? loaded : directToConversation) {
-    widgetStore.navigateToChat()
+  const direct = audience?.direct_to_conversation ?? widgetStore.config?.direct_to_conversation
+  const preview = panel && requestedConversation &&
+    chatStore.getConversations.find(item => item.uuid === requestedConversation)
+  // The XBoard home card already has its preview in the conversation list.
+  if (chatStore.hasConversations && (!panel || preview || ongoing || direct)) {
+    const target = preview || ongoing || chatStore.getConversations[0]
+    if (!await chatStore.loadConversation(target.uuid) || request !== historyRequest) return false
+    if (preview) highlightUnread()
   }
+  if (preview || ongoing || direct) widgetStore.navigateToChat()
   return true
+}
+
+async function restorePanelHistory() {
+  const request = ++historyRequest
+  historyState.value = 'loading'
+  try {
+    const loaded = await fetchInitialConversations(request, true)
+    if (request === historyRequest) historyState.value = loaded ? 'ready' : 'error'
+  } catch {
+    if (request === historyRequest) historyState.value = 'error'
+  }
+}
+
+async function verifyPanelVisitor() {
+  const request = ++historyRequest
+  const session = visitorSessionToVerify
+  historyState.value = 'identifying'
+  let me
+  try {
+    me = (await api.getAuthMe()).data.data
+  } catch {
+    // A 401 resets the session in the interceptor. Other failures are retryable.
+    if (request === historyRequest) {
+      historyState.value = 'error'
+      signalWidgetLoaded(false)
+    }
+    return
+  }
+  if (request !== historyRequest || userStore.userSessionToken !== session) return
+  userStore.setUserMeta(me)
+  void flushVisitorProfile()
+  visitorSessionToVerify = ''
+  void restorePanelHistory()
+  signalWidgetLoaded()
+}
+
+function retryPanelLoad() {
+  if (visitorSessionToVerify) void verifyPanelVisitor()
+  else void restorePanelHistory()
 }
 
 let languageRequest = 0
@@ -145,6 +225,17 @@ const exchangeSupportSyncIdentity = async (message, parentOrigin) => {
   const wasPending = hasPendingSupportSyncIdentity()
   if (refresh && !wasPending && (!userStore.userID || !userStore.userSessionToken || userStore.isVisitor)) return
   const request = ++identityRequest
+  if (!refresh) {
+    resetInitialHistory()
+    historyState.value = 'identifying'
+    closeWidgetWebSocket()
+    userStore.clearSessionToken()
+    clearVisitorProfile()
+    chatStore.resetSession()
+    help.reset()
+    proactive.reset()
+    widgetStore.navigateToHome()
+  }
   try {
     const response = await api.exchangeJWTForSession(message.jwt, refresh ? undefined : message.visitorToken)
     if (request !== identityRequest) return
@@ -158,19 +249,13 @@ const exchangeSupportSyncIdentity = async (message, parentOrigin) => {
     }
 
     if (!refresh) {
-      clearVisitorProfile()
       initVisitorToken(response.headers?.['x-libredesk-clear-visitor'] ? '' : message.visitorToken || '')
-      chatStore.conversations = null
     }
     const restoreHistory = !refresh || (!pending && !userStore.userSessionToken)
     if (pending) {
       // A refresh may complete just after the first send installs a verified
       // session. In that case the pending response is already out of date.
       if (!refresh || !userStore.userSessionToken) {
-        if (!refresh) {
-          userStore.clearSessionToken()
-          chatStore.setCurrentConversation(null)
-        }
         setPendingSupportSyncIdentity(pending_identity)
         userStore.setUserMeta(user, identity_provider)
       }
@@ -179,8 +264,7 @@ const exchangeSupportSyncIdentity = async (message, parentOrigin) => {
       saveSupportSyncSession(session_token, user, userStore)
     }
     if (restoreHistory) {
-      if (!await fetchInitialConversations()) throw new Error('Support Sync history unavailable')
-      if (request !== identityRequest) return
+      void restorePanelHistory()
       signalWidgetLoaded()
     }
     if (request === identityRequest) window.parent.postMessage({ type: 'SUPPORT_SYNC_RESULT', ok: true }, parentOrigin)
@@ -214,31 +298,41 @@ const setupParentMessageListeners = () => {
       // Lite profiles are reference data for the current random visitor only.
       if (parentOrigin && usesVisitorProfileIntegration()) setVisitorProfile(event.data.profile)
     } else if (event.data.type === 'SESSION_DATA') {
+      const sessionToken = event.data.sessionToken
+      if (sessionToken && userStore.userSessionToken && userStore.userSessionToken !== sessionToken) {
+        resetInitialHistory()
+        chatStore.resetSession()
+        widgetStore.navigateToHome()
+      }
+      const request = historyRequest
       if (event.data.visitorToken) {
         initVisitorToken(event.data.visitorToken)
       }
-      const sessionToken = event.data.sessionToken
-      try {
-        if (sessionToken) {
-          userStore.setSessionToken(sessionToken)
-          setApiSessionToken(sessionToken)
-          // Session exists, fetchInitialConversations will load data. Skip WS sync.
-          skipInitialWsSync()
-          // Fetch user metadata for returning visitors.
-          // Guard against stale response if SET_JWT_TOKEN exchange replaced the token.
-          try {
-            const meResp = await api.getAuthMe()
-            if (userStore.userSessionToken === sessionToken) {
-              userStore.setUserMeta(meResp.data.data)
-              void flushVisitorProfile()
-            }
-          } catch {
-            // 401 is handled by the global response interceptor.
-          }
+      if (sessionToken) {
+        userStore.setSessionToken(sessionToken)
+        setApiSessionToken(sessionToken)
+        skipInitialWsSync()
+        if (isPanelIntegration(params)) {
+          visitorSessionToVerify = sessionToken
+          await verifyPanelVisitor()
+          return
         }
-        await fetchInitialConversations()
+        let me
+        try {
+          me = (await api.getAuthMe()).data.data
+        } catch {
+          // The global interceptor clears an expired visitor session.
+        }
+        if (request !== historyRequest) return
+        if (me && userStore.userSessionToken === sessionToken) {
+          userStore.setUserMeta(me)
+          void flushVisitorProfile()
+        }
+      }
+      try {
+        await fetchInitialConversations(request)
       } finally {
-        signalWidgetLoaded()
+        if (request === historyRequest) signalWidgetLoaded()
       }
     } else if (event.data.type === 'SET_LANGUAGE') {
       await setLanguage(event.data.language)
@@ -248,6 +342,7 @@ const setupParentMessageListeners = () => {
       }
     } else if (event.data.type === 'SET_JWT_TOKEN') {
       const request = ++identityRequest
+      resetInitialHistory()
       clearVisitorProfile()
       if (event.data.visitorToken) {
         initVisitorToken(event.data.visitorToken)
@@ -256,11 +351,7 @@ const setupParentMessageListeners = () => {
         proactive.reset()
         help.reset()
         if (widgetStore.currentView === 'help') widgetStore.navigateToHome()
-        chatStore.drafts = {}
-        chatStore.preChatDraft = {}
-        chatStore.handoffDraft = {}
-        chatStore.conversations = null
-        chatStore.setCurrentConversation(null)
+        chatStore.resetSession()
         try {
           const resp = await api.exchangeJWTForSession(event.data.jwt)
           if (request !== identityRequest) return
@@ -269,7 +360,7 @@ const setupParentMessageListeners = () => {
           // Session exists, fetchInitialConversations will load data. Skip WS sync.
           skipInitialWsSync()
           chatStore.conversations = null
-          await fetchInitialConversations()
+          await fetchInitialConversations(historyRequest)
           if (request === identityRequest) signalWidgetLoaded()
         } catch {
           // Axios errors can include the signed identity in config.data.
@@ -280,30 +371,36 @@ const setupParentMessageListeners = () => {
       }
     } else if (event.data.type === 'CLEAR_SESSION') {
       identityRequest++
+      resetInitialHistory()
       clearVisitorProfile()
+      initVisitorToken('')
       proactive.reset()
-      chatStore.drafts = {}
-      chatStore.preChatDraft = {}
-      chatStore.handoffDraft = {}
+      closeWidgetWebSocket()
       userStore.clearSessionToken()
-      chatStore.conversations = null
-      chatStore.setCurrentConversation(null)
+      chatStore.resetSession()
       help.reset()
       widgetStore.navigateToHome()
       signalWidgetLoaded()
     } else if (event.data.type === 'CAMPAIGN_CONTEXT') {
-      await proactive.next(event.data.context, event.data.pageGeneration)
+      if (historyState.value === 'ready') await proactive.next(event.data.context, event.data.pageGeneration)
     } else if (event.data.type === 'CAMPAIGN_EVENT') {
       await proactive.event(event.data.event, event.data.id)
     } else if (event.data.type === 'PAGE_VISIT') {
       sendPageVisit(event.data.url, event.data.title)
     } else if (event.data.type === 'OPEN_CONVERSATION') {
+      if (historyState.value === 'identifying') return
+      if (historyState.value !== 'ready') {
+        requestedConversation = event.data.uuid
+        // The list may still be loading. Once it is available, give the selected
+        // preview precedence over any request for the default conversation.
+        if (chatStore.getConversations.some(item => item.uuid === requestedConversation)) void restorePanelHistory()
+        return
+      }
       if (!chatStore.getConversations.some(conversation => conversation.uuid === event.data.uuid)) return
-      widgetStore.navigateToMessages()
-      if (await chatStore.loadConversation(event.data.uuid, true)) {
-        const seen = new Date(chatStore.currentConversation.contact_last_seen_at)
-        chatStore.previewUnreadUUID = chatStore.getCurrentConversationMessages.find(message => ['agent', 'ai_assistant'].includes(message.author?.type) && new Date(message.created_at) > seen)?.uuid || null
-        widgetStore.navigateToChat()
+      const request = historyRequest
+      const loaded = await widgetStore.navigateToChat(event.data.uuid, true)
+      if (loaded && request === historyRequest && widgetStore.isChatView && chatStore.currentConversation?.uuid === event.data.uuid) {
+        highlightUnread()
       }
     }
   })

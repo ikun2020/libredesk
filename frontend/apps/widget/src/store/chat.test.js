@@ -198,6 +198,57 @@ test('discards an older page if the contact changes while it is loading', async 
   expect(chat.messageCache.hasMessage(conversationUUID, original.uuid)).toBe(false)
 })
 
+test('reset removes private chat data and invalidates in-flight requests even if the same token returns', async () => {
+  const user = useUserStore()
+  user.setUserMeta({ user_id: 42, is_visitor: false }, 'support-sync')
+  chat.drafts = { [conversationUUID]: 'unsent' }
+  chat.preChatDraft = { name: 'previous' }
+  chat.handoffDraft = { email: 'previous@example.test' }
+  chat.previewUnreadUUID = latest.uuid
+  chat.replaceMessages([original], messagePage([original], 2))
+  chat.setTypingStatus(conversationUUID, true)
+  let list, detail, page, newList
+  api.getChatConversations
+    .mockImplementationOnce(() => new Promise(resolve => { list = resolve }))
+    .mockImplementationOnce(() => new Promise(resolve => { newList = resolve }))
+  api.getChatConversation.mockImplementationOnce(() => new Promise(resolve => { detail = resolve }))
+  api.getOlderChatMessages.mockImplementationOnce(() => new Promise(resolve => { page = resolve }))
+  const oldList = chat.fetchConversations(true)
+  const oldPage = chat.loadOlderMessages()
+  const oldDetail = chat.loadConversation(conversationUUID, true)
+
+  chat.resetSession()
+  const newRequest = chat.fetchConversations()
+  list({ data: { data: [{ uuid: conversationUUID }] } })
+  detail(conversationResponse([original]))
+  page({ data: { data: messagePage([original]) } })
+  expect(await Promise.all([oldList, oldDetail, oldPage])).toEqual([false, false, null])
+  expect(chat.isLoadingConversations).toBe(true)
+  expect(chat.currentConversation).toEqual({})
+  expect(chat.messageCache.hasConversation(conversationUUID)).toBe(false)
+  expect(chat.getConversations).toEqual([])
+  expect(chat.previewUnreadUUID).toBeNull()
+  expect(chat.isTyping).toBe(false)
+  expect([chat.drafts, chat.preChatDraft, chat.handoffDraft]).toEqual([{}, {}, {}])
+  newList({ data: { data: [] } })
+  expect(await newRequest).toBe(true)
+})
+
+test('a verified profile token refresh can finish loading the same account history', async () => {
+  const user = useUserStore()
+  user.setUserMeta({ user_id: 42, is_visitor: false }, 'support-sync')
+  let list, detail
+  api.getChatConversations.mockImplementationOnce(() => new Promise(resolve => { list = resolve }))
+  api.getChatConversation.mockImplementationOnce(() => new Promise(resolve => { detail = resolve }))
+  const listing = chat.fetchConversations(true)
+  const loading = chat.loadConversation(conversationUUID, true)
+  user.setSessionToken('renewed')
+  list({ data: { data: [{ uuid: conversationUUID, last_message: latest }] } })
+  detail(conversationResponse([latest]))
+  expect(await Promise.all([listing, loading])).toEqual([true, true])
+  expect(chat.getCurrentConversationMessages).toEqual([latest])
+})
+
 test('refreshes already visible older pages to remove messages recalled while disconnected', async () => {
   chat.replaceMessages([latest], messagePage([latest], 3))
   api.getOlderChatMessages.mockResolvedValueOnce({ data: { data: messagePage([original], 1) } })

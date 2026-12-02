@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, reactive } from 'vue'
+import { ref, computed } from 'vue'
 import api from '@widget/api/index.js'
 import { deepMerge } from '@shared-ui/utils/object.js'
 import { compareMessageEditTimes } from '@shared-ui/utils/message-edits.js'
@@ -17,9 +17,10 @@ export const useChatStore = defineStore('chat', () => {
   const isTyping = ref(false)
   const currentConversation = ref({})
   const conversations = ref(null)
-  const messageCache = reactive(new MessageCache(50))
+  const messageCache = ref(new MessageCache(50))
   const isLoadingConversations = ref(false)
   const isLoadingConversation = ref(false)
+  const failedConversationUUID = ref(null)
   const history = ref({ beforeID: 0, pages: 1, loading: false })
   const hasOlderMessages = computed(() => history.value.beforeID > 0)
   const messageCacheVersion = ref(0)
@@ -31,7 +32,7 @@ export const useChatStore = defineStore('chat', () => {
     messageCacheVersion.value // Force reactivity tracking
     const convId = currentConversation.value?.uuid
     if (!convId) return []
-    return messageCache.getAllPagesMessages(convId)
+    return messageCache.value.getAllPagesMessages(convId)
   })
   const getCurrentConversationLastMessage = computed(
     () => getCurrentConversationMessages.value.at(-1) || null
@@ -86,7 +87,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   const addMessageToConversation = (conversationUUID, message) => {
-    messageCache.addMessage(conversationUUID, message)
+    messageCache.value.addMessage(conversationUUID, message)
     messageUpdateVersion++
     messageCacheVersion.value++ // Trigger reactivity
     const shouldIncrementUnread = ['agent', 'ai_assistant'].includes(message.author?.type)
@@ -111,7 +112,7 @@ export const useChatStore = defineStore('chat', () => {
       status: files.length > 0 ? 'uploading' : 'sending',
       created_at: new Date().toISOString()
     }
-    messageCache.addMessage(conversationUUID, pendingMessage)
+    messageCache.value.addMessage(conversationUUID, pendingMessage)
     messageCacheVersion.value++ // Trigger reactivity
 
     updateConversationListLastMessage(conversationUUID, pendingMessage)
@@ -120,13 +121,13 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   const replaceMessage = (conversationUUID, msgID, actualMessage) => {
-    messageCache.updateMessage(conversationUUID, msgID, actualMessage)
+    messageCache.value.updateMessage(conversationUUID, msgID, actualMessage)
     messageCacheVersion.value++ // Trigger reactivity
     updateConversationListLastMessage(conversationUUID, actualMessage)
   }
 
   const removeMessage = (conversationUUID, msgID) => {
-    messageCache.removeMessage(conversationUUID, msgID)
+    messageCache.value.removeMessage(conversationUUID, msgID)
     messageCacheVersion.value++ // Trigger reactivity
   }
 
@@ -140,13 +141,13 @@ export const useChatStore = defineStore('chat', () => {
     messageUpdateVersion++
 
     const patch = { content, text_content, content_type, updated_at, edited_at }
-    const message = messageCache.getMessage(conversationUUID, uuid)
+    const message = messageCache.value.getMessage(conversationUUID, uuid)
     const staleMessage = compareMessageEditTimes(message?.updated_at, updated_at) > 0
     if (recalled_at) {
       removeMessage(conversationUUID, uuid)
       if (previewUnreadUUID.value === uuid) previewUnreadUUID.value = null
     } else if (message && !staleMessage) {
-      messageCache.updateMessage(conversationUUID, uuid, patch)
+      messageCache.value.updateMessage(conversationUUID, uuid, patch)
       messageCacheVersion.value++
     }
 
@@ -180,14 +181,22 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  // Retry a snapshot that raced a live message, edit, or recall.
-  const fetchAfterMessageUpdates = async (request, isCurrent = () => true) => {
+  const sessionGuard = () => {
+    const cache = messageCache.value
     const token = userStore.userSessionToken
+    const account = userStore.isSupportSync && userStore.userID
+    return () => cache === messageCache.value && (account
+      ? !!userStore.userSessionToken && userStore.isSupportSync && account === userStore.userID
+      : token === userStore.userSessionToken)
+  }
+
+  // Retry a snapshot that raced a live message, edit, or recall.
+  const fetchAfterMessageUpdates = async (request, isCurrent) => {
     let response, version
     do {
       version = messageUpdateVersion
       response = await request()
-      if (!isCurrent() || token !== userStore.userSessionToken) return null
+      if (!isCurrent()) return null
     } while (version !== messageUpdateVersion)
     return response
   }
@@ -201,10 +210,13 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     const version = ++conversationLoadVersion
-    const token = userStore.userSessionToken
-    const isCurrent = () => version === conversationLoadVersion && token === userStore.userSessionToken
+    const sameSession = sessionGuard()
+    const isCurrent = () => version === conversationLoadVersion && sameSession()
     try {
-      if (!silent) isLoadingConversation.value = true
+      if (!silent) {
+        isLoadingConversation.value = true
+        failedConversationUUID.value = null
+      }
       const snapshot = await fetchAfterMessageUpdates(async () => {
         const { data: { data } } = await api.getChatConversation(conversationUUID)
         const messages = [...data.messages]
@@ -232,6 +244,8 @@ export const useChatStore = defineStore('chat', () => {
         listItem.last_message = conversation.last_message
       }
     } catch (error) {
+      if (!isCurrent()) return false
+      if (!silent) failedConversationUUID.value = conversationUUID
       console.error('Error fetching conversation:', error)
       return false
     } finally {
@@ -244,8 +258,8 @@ export const useChatStore = defineStore('chat', () => {
     const convId = currentConversation.value?.uuid
     if (!convId) return
     if (Array.isArray(newMessages)) {
-      messageCache.purgeConversation(convId)
-      messageCache.addMessages(convId, newMessages, 1, 1)
+      messageCache.value.purgeConversation(convId)
+      messageCache.value.addMessages(convId, newMessages, 1, 1)
       history.value = {
         beforeID: boundary.has_more_messages ? boundary.next_before_id : 0,
         pages,
@@ -266,16 +280,18 @@ export const useChatStore = defineStore('chat', () => {
 
     const beforeID = page.beforeID
     page.loading = true
+    const sameSession = sessionGuard()
+    const isCurrent = () => history.value === page && sameSession()
     try {
       const response = await fetchAfterMessageUpdates(
         () => api.getOlderChatMessages(conversationUUID, beforeID),
-        () => history.value === page
+        isCurrent
       )
-      if (!response || history.value !== page) return null
+      if (!response || !isCurrent()) return null
       const { messages, has_more_messages, next_before_id } = response.data.data
       page.pages++
       page.beforeID = has_more_messages ? next_before_id : 0
-      messageCache.addMessages(conversationUUID, messages, page.pages, page.pages)
+      messageCache.value.addMessages(conversationUUID, messages, page.pages, page.pages)
       messageCacheVersion.value++
       return true
     } catch (error) {
@@ -308,6 +324,7 @@ export const useChatStore = defineStore('chat', () => {
   const setCurrentConversation = (conversation) => {
     conversationLoadVersion++
     isLoadingConversation.value = false
+    failedConversationUUID.value = null
     if (conversation?.uuid !== currentConversation.value?.uuid) {
       history.value = { beforeID: 0, pages: 1, loading: false }
     }
@@ -328,25 +345,38 @@ export const useChatStore = defineStore('chat', () => {
       return true
     }
 
+    const sameSession = sessionGuard()
     try {
       if (!silent) isLoadingConversations.value = true
-      const response = await fetchAfterMessageUpdates(api.getChatConversations)
-      if (!response) return false
+      const response = await fetchAfterMessageUpdates(api.getChatConversations, sameSession)
+      if (!response || !sameSession()) return false
       conversations.value = response.data.data || []
       return true
     } catch {
       return false
     } finally {
-      if (!silent) isLoadingConversations.value = false
+      if (!silent && sameSession()) isLoadingConversations.value = false
     }
+  }
+
+  const resetSession = () => {
+    setCurrentConversation(null)
+    messageCache.value = new MessageCache(50)
+    conversations.value = null
+    isLoadingConversations.value = false
+    previewUnreadUUID.value = null
+    drafts.value = {}
+    preChatDraft.value = {}
+    handoffDraft.value = {}
   }
 
   const updateCurrentConversationLastSeen = async () => {
     const conversationUUID = currentConversation.value?.uuid
     if (!conversationUUID) return
+    const sameSession = sessionGuard()
     try {
       await api.updateConversationLastSeen(conversationUUID)
-      if (conversations.value && Array.isArray(conversations.value)) {
+      if (sameSession() && Array.isArray(conversations.value)) {
         const conv = conversations.value.find((c) => c.uuid === conversationUUID)
         if (conv) {
           conv.unread_message_count = 0
@@ -396,6 +426,7 @@ export const useChatStore = defineStore('chat', () => {
     currentConversation,
     isLoadingConversations,
     isLoadingConversation,
+    failedConversationUUID,
 
     getCurrentConversationMessages,
     getCurrentConversationLastMessage,
@@ -413,6 +444,7 @@ export const useChatStore = defineStore('chat', () => {
     clearMessages,
     setTypingStatus,
     setCurrentConversation,
+    resetSession,
     fetchConversations,
     loadConversation,
     loadOlderMessages,

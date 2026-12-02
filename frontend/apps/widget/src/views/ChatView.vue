@@ -3,50 +3,53 @@
     <!-- Chat header -->
     <ChatHeader @goBack="goBack" @error="handleError" />
 
-    <ProactiveMessage
-      v-if="showPreChatForm && proactive.pending"
-      :pending="proactive.pending"
-      class="px-4 pt-4"
+    <ConversationLoading
+      v-if="chatStore.isLoadingConversation || chatStore.failedConversationUUID"
+      :failed="!!chatStore.failedConversationUUID"
+      @retry="chatStore.loadConversation(chatStore.failedConversationUUID, true)"
     />
+    <template v-else>
+      <ProactiveMessage
+        v-if="showPreChatForm && proactive.pending"
+        :pending="proactive.pending"
+        class="px-4 pt-4"
+      />
 
-    <!-- Pre-chat form -->
-    <PreChatForm
-      v-if="showPreChatForm"
-      @submit="handlePreChatFormSubmit"
-      :exclude-default-fields="!!userStore.userSessionToken"
-      :is-submitting="isInitializing"
-      class="flex-1 min-h-0"
-    />
+      <PreChatForm
+        v-if="showPreChatForm"
+        @submit="handlePreChatFormSubmit"
+        :exclude-default-fields="!!userStore.userSessionToken"
+        :is-submitting="isInitializing"
+        class="flex-1 min-h-0"
+      />
 
-    <!-- Messages container (when no pre-chat form) -->
-    <ChatMessages
-      v-else
-      ref="chatMessages"
-      :showPreChatForm="showPreChatForm"
-      :handoff-form-submitting="isSubmittingHandoffForm"
-      @suggested-reply="sendSuggestedReply"
-      @handoff-form-submit="submitHandoffForm"
-    />
+      <ChatMessages
+        v-else
+        ref="chatMessages"
+        :showPreChatForm="showPreChatForm"
+        :handoff-form-submitting="isSubmittingHandoffForm"
+        @suggested-reply="sendSuggestedReply"
+        @handoff-form-submit="submitHandoffForm"
+      />
 
-    <!-- Error display -->
-    <WidgetError :errorMessage="errorMessage" />
+      <WidgetError :errorMessage="errorMessage" />
 
-    <!-- Message input (only when pre-chat form is not shown) -->
-    <MessageInput
-      v-if="!showPreChatForm && !isConversationClosed && !hasPendingHandoffForm"
-      ref="messageInput"
-      @error="handleError"
-    />
+      <MessageInput
+        v-if="!showPreChatForm && !isConversationClosed && !hasPendingHandoffForm"
+        ref="messageInput"
+        @error="handleError"
+      />
 
-    <!-- Closed conversation notice -->
-    <div v-if="isConversationClosed" class="border-t p-4 text-center text-sm text-muted-foreground">
-      {{ $t('widget.conversationClosed') }}
-    </div>
+      <div v-if="isConversationClosed" class="border-t p-4 text-center text-sm text-muted-foreground">
+        {{ $t('widget.conversationClosed') }}
+      </div>
+    </template>
   </div>
 </template>
 
 <script setup>
 import { ref, computed } from 'vue'
+import ConversationLoading from '@widget/components/ConversationLoading.vue'
 import { useWidgetStore } from '@widget/store/widget.js'
 import { useUserStore } from '@widget/store/user.js'
 import { useChatStore } from '@widget/store/chat.js'

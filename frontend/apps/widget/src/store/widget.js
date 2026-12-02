@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
+import { useChatStore } from './chat.js'
 
 export const useWidgetStore = defineStore('widget', () => {
     // State
@@ -54,7 +55,7 @@ export const useWidgetStore = defineStore('widget', () => {
         window.parent.postMessage({ type: 'CLOSE_WIDGET' }, '*')
     }
 
-    const navigateToChat = () => {
+    const navigateToChat = (conversationUUID, force = false) => {
         currentView.value = 'messages'
         isInChatView.value = true
         // Restore expanded state if it was expanded before leaving
@@ -62,6 +63,11 @@ export const useWidgetStore = defineStore('widget', () => {
             setTimeout(() => {
                 expandWidget()
             }, 100)
+        }
+        if (conversationUUID) {
+            const chat = useChatStore()
+            if (chat.currentConversation?.uuid !== conversationUUID) chat.setCurrentConversation(null)
+            return chat.loadConversation(conversationUUID, force)
         }
     }
 

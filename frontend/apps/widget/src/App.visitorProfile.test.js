@@ -8,6 +8,7 @@ const usesVisitorProfileIntegration = vi.hoisted(() => vi.fn(() => false))
 const setVisitorProfile = vi.hoisted(() => vi.fn())
 const clearVisitorProfile = vi.hoisted(() => vi.fn())
 const flushVisitorProfile = vi.hoisted(() => vi.fn())
+const registerStores = vi.hoisted(() => vi.fn())
 const pending = vi.hoisted(() => ({ token: '' }))
 const widget = reactive({ config: {}, isDark: false, branding: {}, currentView: 'chat' })
 const user = reactive({ userSessionToken: 'old-session', isVisitor: false })
@@ -24,7 +25,7 @@ vi.mock('@widget/api/index.js', () => ({ default: api, saveSession, usesVisitorP
     store.setSessionToken(token)
     store.setUserMeta(meta, 'support-sync')
   }),
-  setApiSessionToken: vi.fn(), initVisitorToken: vi.fn(), registerStores: vi.fn() }))
+  setApiSessionToken: vi.fn(), initVisitorToken: vi.fn(), registerStores }))
 vi.mock('@widget/store/widget.js', () => ({ useWidgetStore: () => widget }))
 vi.mock('@widget/store/chat.js', () => ({ useChatStore: () => chat }))
 vi.mock('@widget/store/user.js', () => ({ useUserStore: () => user }))
@@ -34,8 +35,8 @@ vi.mock('@widget/websocket.js', () => ({ initWidgetWS: vi.fn(), closeWidgetWebSo
 vi.mock('@widget/composables/useUnreadCount.js', () => ({ useUnreadCount: vi.fn() }))
 vi.mock('@widget/composables/useReplyPreviews.js', () => ({ useReplyPreviews: vi.fn() }))
 vi.mock('@shared-ui/composables/useNotificationSound.js', () => ({ initAudioContext: vi.fn() }))
-vi.mock('@widget/layouts/MainLayout.vue', () => ({ default: { template: '<div>chat</div>' } }))
-vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'en' }, setLocaleMessage: vi.fn() }) }))
+vi.mock('@widget/layouts/MainLayout.vue', () => ({ default: { template: '<textarea aria-label="Message"></textarea>' } }))
+vi.mock('vue-i18n', () => ({ useI18n: () => ({ locale: { value: 'en' }, t: key => key, setLocaleMessage: vi.fn() }) }))
 
 import App from './App.vue'
 
@@ -55,17 +56,34 @@ beforeEach(async () => {
   Object.assign(chat, {
     drafts: { thread: '尚未发送的正文' }, preChatDraft: { message: 'first draft' }, handoffDraft: {},
     conversations: [{ uuid: 'thread' }], currentConversation: { uuid: 'thread' },
-    hasConversations: false, getConversations: [], supportSyncConversation: null,
+    hasConversations: false, getConversations: [], getCurrentConversationMessages: [], supportSyncConversation: null,
     fetchConversations: vi.fn().mockResolvedValue(true), loadConversation: vi.fn().mockResolvedValue(true),
-    setCurrentConversation: vi.fn(value => { chat.currentConversation = value })
+    setCurrentConversation: vi.fn(value => { chat.currentConversation = value }),
+    resetSession: vi.fn(() => {
+      chat.conversations = null
+      chat.setCurrentConversation(null)
+      chat.drafts = {}
+      chat.preChatDraft = {}
+      chat.handoffDraft = {}
+    })
   })
-  Object.assign(widget, { config: {}, currentView: 'chat', navigateToHome: vi.fn(), navigateToChat: vi.fn() })
+  Object.assign(widget, {
+    config: {}, currentView: 'chat', navigateToHome: vi.fn(), navigateToMessages: vi.fn(), navigateToChat: vi.fn()
+  })
   user.userSessionToken = 'old-session'
   user.userID = null
   user.isVisitor = false
+  user.isSupportSync = false
   user.setSessionToken = vi.fn(token => { user.userSessionToken = token })
-  user.setUserMeta = vi.fn(meta => { user.userID = meta.user_id; user.isVisitor = meta.is_visitor })
-  user.clearSessionToken = vi.fn(() => { user.userSessionToken = ''; pending.token = '' })
+  user.setUserMeta = vi.fn((meta, provider) => {
+    user.userID = meta.user_id || null
+    user.isVisitor = meta.is_visitor
+    user.isSupportSync = provider === 'support-sync' && !meta.is_visitor
+  })
+  user.clearSessionToken = vi.fn(() => {
+    Object.assign(user, { userSessionToken: '', userID: null, isVisitor: true, isSupportSync: false })
+    pending.token = ''
+  })
   saveSession.mockImplementation(token => { user.userSessionToken = token })
   originalParent = Object.getOwnPropertyDescriptor(window, 'parent')
   parent = { postMessage: vi.fn() }
@@ -75,6 +93,7 @@ beforeEach(async () => {
   host = document.createElement('div')
   document.body.append(host)
   app = createApp(App)
+  app.config.globalProperties.$t = key => key
   app.mount(host)
   await settle()
   parent.postMessage.mockClear()
@@ -150,6 +169,78 @@ const signedResponse = (userID = 42) => ({
 const pendingResponse = (token = 'pending-proof') => ({
   data: { data: { identity_provider: 'support-sync', pending_identity: token, user: { is_visitor: false } } }
 })
+const ongoingThread = (uuid = 'ongoing') => {
+  chat.supportSyncConversation = { uuid, status_category: 'open' }
+  chat.getConversations = [chat.supportSyncConversation]
+  chat.hasConversations = true
+}
+
+test('a returning Lite visitor opens after the session check and loads only the history list on Home', async () => {
+  usesVisitorProfileIntegration.mockReturnValue(true)
+  window.history.replaceState({}, '', window.location.href + '&integration=lite')
+  widget.currentView = 'home'
+  widget.config.visitors = { direct_to_conversation: false }
+  const identity = Promise.withResolvers()
+  const list = Promise.withResolvers()
+  api.getAuthMe.mockReturnValueOnce(identity.promise)
+  chat.fetchConversations.mockReturnValueOnce(list.promise)
+  await message('SESSION_DATA', { sessionToken: 'returning-visitor' })
+  const loaded = expect.objectContaining({ type: 'WIDGET_LOADED' })
+  expect(parent.postMessage).not.toHaveBeenCalledWith(loaded, '*')
+
+  identity.resolve({ data: { data: { user_id: 12, is_visitor: true } } })
+  await settle()
+  expect(user.userID).toBe(12)
+  expect(parent.postMessage).toHaveBeenCalledWith(loaded, '*')
+  expect(chat.fetchConversations).toHaveBeenCalledOnce()
+  expect(host.querySelector('textarea')).toBeNull()
+  chat.hasConversations = true
+  chat.getConversations = [{ uuid: 'old-thread' }]
+  list.resolve(true)
+  await settle()
+  expect(chat.loadConversation).not.toHaveBeenCalled()
+  expect(widget.navigateToChat).not.toHaveBeenCalled()
+  expect(host.querySelector('textarea')).not.toBeNull()
+})
+
+test('a returning guest retries a temporary identity failure before history or the composer is available', async () => {
+  window.history.replaceState({}, '', window.location.href + '&integration=lite')
+  api.getAuthMe.mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({ data: { data: { user_id: 12, is_visitor: true } } })
+  await message('SESSION_DATA', { sessionToken: 'guest-session' })
+  expect(chat.fetchConversations).not.toHaveBeenCalled()
+  expect(host.querySelector('[role="alert"]')).not.toBeNull()
+  expect(host.querySelector('textarea')).toBeNull()
+  host.querySelector('button').click()
+  await settle()
+  expect(api.getAuthMe).toHaveBeenCalledTimes(2)
+  expect(chat.fetchConversations).toHaveBeenCalledOnce()
+  expect(user.userSessionToken).toBe('guest-session')
+  expect(host.querySelector('textarea')).not.toBeNull()
+})
+
+test.each([false, true])('expiry during history restoration discards the late failure (signed=%s)', async signed => {
+  const list = Promise.withResolvers()
+  chat.fetchConversations.mockReturnValueOnce(list.promise)
+  if (signed) {
+    signedMode()
+    api.exchangeJWTForSession.mockResolvedValueOnce(signedResponse())
+    await message('SUPPORT_SYNC_AUTH', { jwt: 'signed.jwt' })
+  } else {
+    window.history.replaceState({}, '', window.location.href + '&integration=lite')
+    api.getAuthMe.mockResolvedValueOnce({ data: { data: { user_id: 12, is_visitor: true } } })
+    await message('SESSION_DATA', { sessionToken: 'guest-session' })
+  }
+  parent.postMessage.mockClear()
+  user.clearSessionToken()
+  chat.resetSession()
+  registerStores.mock.calls[0][0].onSessionExpired(signed)
+  list.resolve(false)
+  await settle()
+  expect(host.querySelector('[role="alert"]')).toBeNull()
+  expect(host.querySelector('textarea') !== null).toBe(!signed)
+  expect(parent.postMessage.mock.calls.some(([data]) => data.type === 'WIDGET_LOADED')).toBe(!signed)
+})
 
 test('Support Sync keeps a new signed user pending and rotates the sealed identity without replacing drafts', async () => {
   signedMode()
@@ -193,25 +284,41 @@ test('Support Sync rejects exchanges without the strict server marker', async ()
   expect(parent.postMessage.mock.calls.some(([event]) => event.type === 'WIDGET_LOADED')).toBe(false)
 })
 
-test('Support Sync waits for history but becomes ready while the help center is still loading', async () => {
+test('Support Sync opens after verification while the list, messages and help are still loading', async () => {
   signedMode()
   widget.config.help = { help_center_id: 1 }
-  api.exchangeJWTForSession.mockResolvedValue(signedResponse())
-  let finishHistory
-  let finishHelp
-  chat.fetchConversations.mockReturnValueOnce(new Promise(resolve => { finishHistory = resolve }))
-  help.load.mockReturnValueOnce(new Promise(resolve => { finishHelp = resolve }))
+  const identity = Promise.withResolvers()
+  const list = Promise.withResolvers()
+  const history = Promise.withResolvers()
+  const helpData = Promise.withResolvers()
+  api.exchangeJWTForSession.mockReturnValueOnce(identity.promise)
+  chat.fetchConversations.mockReturnValueOnce(list.promise)
+  chat.loadConversation.mockReturnValueOnce(history.promise)
+  help.load.mockReturnValueOnce(helpData.promise)
 
   await message('SUPPORT_SYNC_AUTH', { jwt: 'signed.jwt' })
   expect(parent.postMessage).not.toHaveBeenCalled()
-  expect(help.load).not.toHaveBeenCalled()
+  expect(chat.fetchConversations).not.toHaveBeenCalled()
 
-  finishHistory(true)
+  identity.resolve(signedResponse())
   await settle()
-  expect(help.load).toHaveBeenCalledOnce()
   expect(parent.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'WIDGET_LOADED' }), '*')
   expect(parent.postMessage).toHaveBeenCalledWith({ type: 'SUPPORT_SYNC_RESULT', ok: true }, 'https://panel.example.test')
-  finishHelp()
+  expect(chat.fetchConversations).toHaveBeenCalledOnce()
+  expect(host.querySelector('[role="status"]')).not.toBeNull()
+  expect(host.querySelector('textarea')).toBeNull()
+
+  ongoingThread()
+  list.resolve(true)
+  await settle()
+  expect(chat.loadConversation).toHaveBeenCalledWith('ongoing')
+  expect(host.querySelector('textarea')).toBeNull()
+  history.resolve(true)
+  await settle()
+  expect(widget.navigateToChat).toHaveBeenCalledOnce()
+  expect(host.querySelector('textarea')).not.toBeNull()
+  expect(help.load).toHaveBeenCalledOnce()
+  helpData.resolve()
 })
 
 test('Support Sync restores history and updates profile without exposing the session or clearing drafts', async () => {
@@ -233,6 +340,27 @@ test('Support Sync restores history and updates profile without exposing the ses
   expect(parent.postMessage).toHaveBeenLastCalledWith({ type: 'SUPPORT_SYNC_RESULT', ok: false }, 'https://panel.example.test')
 })
 
+test('same-account profile rotation during history restore keeps loading the selected conversation', async () => {
+  signedMode()
+  const history = Promise.withResolvers()
+  ongoingThread()
+  chat.loadConversation.mockReturnValueOnce(history.promise)
+  api.exchangeJWTForSession.mockResolvedValueOnce(signedResponse())
+  await message('SUPPORT_SYNC_AUTH', { jwt: 'initial.jwt' })
+  expect(chat.loadConversation).toHaveBeenCalledWith('ongoing')
+  const drafts = chat.drafts
+  const refreshed = signedResponse()
+  refreshed.data.data.session_token = 'renewed-session'
+  api.exchangeJWTForSession.mockResolvedValueOnce(refreshed)
+  await message('SUPPORT_SYNC_PROFILE', { jwt: 'refresh.jwt' })
+  history.resolve(true)
+  await settle()
+  expect(user.userSessionToken).toBe('renewed-session')
+  expect(chat.drafts).toBe(drafts)
+  expect(widget.navigateToChat).toHaveBeenCalledOnce()
+  expect(host.querySelector('textarea')).not.toBeNull()
+})
+
 test('verified Support Sync opens the ongoing thread even when newer resolved history exists', async () => {
   signedMode()
   api.exchangeJWTForSession.mockResolvedValue(signedResponse())
@@ -249,13 +377,88 @@ test('verified Support Sync opens the ongoing thread even when newer resolved hi
 test('Support Sync does not enter an empty chat when the ongoing conversation fails to load', async () => {
   signedMode()
   api.exchangeJWTForSession.mockResolvedValue(signedResponse())
-  const ongoing = { uuid: 'ongoing', status_category: 'open' }
-  chat.hasConversations = true
-  chat.getConversations = [ongoing]
-  chat.supportSyncConversation = ongoing
+  ongoingThread()
   chat.loadConversation.mockResolvedValueOnce(false)
   widget.config.users = { direct_to_conversation: true }
   await message('SUPPORT_SYNC_AUTH', { jwt: 'signed.jwt' })
   expect(chat.loadConversation).toHaveBeenCalledExactlyOnceWith('ongoing')
   expect(widget.navigateToChat).not.toHaveBeenCalled()
+})
+
+test.each(['list', 'messages'])('failure loading %s keeps the signed session and allows a retry', async stage => {
+  signedMode()
+  api.exchangeJWTForSession.mockResolvedValue(signedResponse())
+  ongoingThread()
+  const request = stage === 'list' ? chat.fetchConversations : chat.loadConversation
+  request.mockResolvedValueOnce(false)
+
+  await message('SUPPORT_SYNC_AUTH', { jwt: 'signed.jwt' })
+  expect(user.userSessionToken).toBe('signed-session')
+  expect(parent.postMessage).not.toHaveBeenCalledWith({ type: 'SUPPORT_SYNC_RESULT', ok: false }, expect.anything())
+  expect(widget.navigateToChat).not.toHaveBeenCalled()
+  expect(host.querySelector('textarea')).toBeNull()
+  expect(host.querySelector('[role="alert"]')).not.toBeNull()
+  const retry = [...host.querySelectorAll('button')].find(button => button.textContent.includes('globals.terms.tryAgain'))
+  expect(retry).toBeDefined()
+  retry.click()
+  await settle()
+  expect(request).toHaveBeenCalledTimes(2)
+  expect(api.exchangeJWTForSession).toHaveBeenCalledOnce()
+  expect(user.userID).toBe(42)
+  expect(widget.navigateToChat).toHaveBeenCalledOnce()
+  expect(host.querySelector('textarea')).not.toBeNull()
+})
+
+test.each(['sign out', 'switch account'])('a late detail response after %s cannot open the former thread', async action => {
+  signedMode()
+  api.exchangeJWTForSession.mockResolvedValueOnce(signedResponse())
+  const history = Promise.withResolvers()
+  ongoingThread('former-thread')
+  chat.loadConversation.mockReturnValueOnce(history.promise)
+  await message('SUPPORT_SYNC_AUTH', { jwt: 'first.jwt' })
+  expect(chat.loadConversation).toHaveBeenCalledWith('former-thread')
+
+  chat.hasConversations = false
+  chat.supportSyncConversation = null
+  chat.getConversations = []
+  if (action === 'sign out') {
+    await message('CLEAR_SESSION')
+  } else {
+    api.exchangeJWTForSession.mockResolvedValueOnce(signedResponse(99))
+    await message('SUPPORT_SYNC_AUTH', { jwt: 'next-account.jwt' })
+    expect(user.userID).toBe(99)
+  }
+  parent.postMessage.mockClear()
+  history.resolve(true)
+  await settle()
+  expect(widget.navigateToChat).not.toHaveBeenCalled()
+  expect(host.querySelector('[role="alert"]')).toBeNull()
+  expect(host.querySelector('textarea')).not.toBeNull()
+  expect(parent.postMessage).not.toHaveBeenCalled()
+})
+
+test('a notification opens the chosen thread while the default history request is still pending', async () => {
+  signedMode()
+  api.exchangeJWTForSession.mockResolvedValue(signedResponse())
+  ongoingThread('default-thread')
+  chat.getConversations.push({ uuid: 'notification-thread' })
+  const defaultDetail = Promise.withResolvers()
+  chat.loadConversation.mockImplementation(async uuid => {
+    if (uuid === 'default-thread') return defaultDetail.promise
+    chat.currentConversation = { uuid }
+    return true
+  })
+  await message('SUPPORT_SYNC_AUTH', { jwt: 'signed.jwt' })
+  expect(chat.loadConversation).toHaveBeenCalledWith('default-thread')
+
+  await message('OPEN_CONVERSATION', { uuid: 'notification-thread' })
+  expect(chat.loadConversation.mock.calls.map(([uuid]) => uuid)).toEqual(['default-thread', 'notification-thread'])
+  expect(chat.currentConversation.uuid).toBe('notification-thread')
+  expect(host.querySelector('textarea')).not.toBeNull()
+  expect(widget.navigateToChat).toHaveBeenCalledOnce()
+
+  defaultDetail.resolve(false)
+  await settle()
+  expect(widget.navigateToChat).toHaveBeenCalledOnce()
+  expect(host.querySelector('[role="alert"]')).toBeNull()
 })
