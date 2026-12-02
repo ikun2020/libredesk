@@ -698,6 +698,12 @@ updated_at = NOW()
 WHERE uuid = $1;
 
 
+-- name: lock-ai-conversation-for-resolve
+SELECT c.id FROM conversations c
+WHERE c.uuid = $1 AND c.assigned_user_id = $2
+  AND c.status_id IN (SELECT id FROM conversation_statuses WHERE category = 'open')
+FOR UPDATE OF c;
+
 -- name: update-conversation-status
 WITH new_status AS (
     SELECT id, category FROM conversation_statuses WHERE name = $2
@@ -718,6 +724,16 @@ WHERE uuid = $1
       AND assigned_user_id IS NOT DISTINCT FROM $5::bigint
       AND assigned_team_id IS NOT DISTINCT FROM $6::int
       AND status_id IN (SELECT id FROM conversation_statuses WHERE category = 'open')
+  ))
+  AND ($7::bigint IS NULL OR $7 = (
+      -- Match the inbound ordering and visibility used by get-messages for AI.
+      SELECT m.id FROM conversation_messages m
+      WHERE m.conversation_id = conversations.id AND m.type = 'incoming'
+        AND m.sender_type = 'contact' AND NOT m.private
+        AND NOT COALESCE((m.meta->>'continuity_email')::boolean, false)
+        AND NOT COALESCE((m.meta->>'is_csat')::boolean, false)
+        AND m.meta->>'recalled_at' IS NULL
+      ORDER BY m.created_at DESC, m.id DESC LIMIT 1
   ));
 
 -- name: get-bulk-open-conversation-candidates

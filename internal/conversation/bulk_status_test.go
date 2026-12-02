@@ -68,7 +68,7 @@ func TestBulkOpenConversationCandidatesAndGuard(t *testing.T) {
 	update := func(candidate BulkOpenConversation, status string, want int64) {
 		t.Helper()
 		res, err := m.q.UpdateConversationStatus.Exec(candidate.UUID, status, time.Time{}, candidate.UpdatedAt,
-			candidate.AssignedUserID, candidate.AssignedTeamID)
+			candidate.AssignedUserID, candidate.AssignedTeamID, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

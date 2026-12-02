@@ -3,6 +3,7 @@ package conversation
 
 import (
 	"cmp"
+	"context"
 	"database/sql"
 	"embed"
 	"encoding/json"
@@ -380,6 +381,7 @@ type queries struct {
 	UpdateConversationCustomAttributes  *sqlx.Stmt `query:"update-conversation-custom-attributes"`
 	UpdateConversationPriority          *sqlx.Stmt `query:"update-conversation-priority"`
 	UpdateConversationStatus            *sqlx.Stmt `query:"update-conversation-status"`
+	LockAIConversationForResolve        *sqlx.Stmt `query:"lock-ai-conversation-for-resolve"`
 	UpdateConversationLastMessage       *sqlx.Stmt `query:"update-conversation-last-message"`
 	InsertConversationParticipant       *sqlx.Stmt `query:"insert-conversation-participant"`
 	InsertConversation                  *sqlx.Stmt `query:"insert-conversation"`
@@ -499,13 +501,17 @@ func (c *Manager) CreateConversation(contactID, inboxID int, lastMessage string,
 
 // GetConversation retrieves a conversation by its ID or UUID.
 func (c *Manager) GetConversation(id int, uuid, refNum string) (models.Conversation, error) {
+	return c.getConversation(c.q.GetConversation, id, uuid, refNum)
+}
+
+func (c *Manager) getConversation(query *sqlx.Stmt, id int, uuid, refNum string) (models.Conversation, error) {
 	var conversation models.Conversation
 	var uuidParam any
 	if uuid != "" {
 		uuidParam = uuid
 	}
 
-	if err := c.q.GetConversation.Get(&conversation, id, uuidParam, refNum); err != nil {
+	if err := query.Get(&conversation, id, uuidParam, refNum); err != nil {
 		if err == sql.ErrNoRows {
 			return conversation, envelope.NewError(envelope.NotFoundError,
 				c.i18n.T("validation.notFoundConversation"), nil)
@@ -1217,6 +1223,44 @@ func (c *Manager) UpdateOpenConversationStatus(conversation models.Conversation,
 	return c.updateConversationStatus(conversation, status, time.Time{}, actor, &conversation.UpdatedAt)
 }
 
+// ResolveAIConversationIfCurrent resolves only the assistant's active conversation and the inbound it answered.
+func (c *Manager) ResolveAIConversationIfCurrent(uuid string, assistant umodels.User, inboundID int) (bool, error) {
+	if assistant.Type != umodels.UserTypeAIAssistant || assistant.ID <= 0 || inboundID <= 0 {
+		return false, nil
+	}
+	tx, err := c.db.BeginTxx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	// Message inserts take a foreign-key lock on this row. Wait for previous inserts, then
+	// check their committed messages in a new statement before releasing the row.
+	var id int
+	if err := tx.Stmtx(c.q.LockAIConversationForResolve).Get(&id, uuid, assistant.ID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	before, err := c.getConversation(tx.Stmtx(c.q.GetConversation), id, "", "")
+	if err != nil {
+		return false, err
+	}
+	result, err := tx.Stmtx(c.q.UpdateConversationStatus).Exec(uuid, models.StatusResolved, time.Time{}, nil, nil, nil, inboundID)
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil || rows == 0 {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, c.afterConversationStatusChange(before, models.StatusResolved, time.Time{}, assistant)
+}
+
 func (c *Manager) updateConversationStatus(conversationBeforeChange models.Conversation, status string, snoozeUntil time.Time, actor umodels.User, expectedUpdatedAt *time.Time) (bool, error) {
 	uuid := conversationBeforeChange.UUID
 	oldStatus := conversationBeforeChange.Status.String
@@ -1229,7 +1273,7 @@ func (c *Manager) updateConversationStatus(conversationBeforeChange models.Conve
 
 	// Update the conversation status.
 	result, err := c.q.UpdateConversationStatus.Exec(uuid, status, snoozeUntil, expectedUpdatedAt,
-		conversationBeforeChange.AssignedUserID, conversationBeforeChange.AssignedTeamID)
+		conversationBeforeChange.AssignedUserID, conversationBeforeChange.AssignedTeamID, nil)
 	if err != nil {
 		c.lo.Error("error updating conversation status", "error", err)
 		return false, envelope.NewError(envelope.GeneralError, c.i18n.T("globals.messages.somethingWentWrong"), nil)
@@ -1237,6 +1281,13 @@ func (c *Manager) updateConversationStatus(conversationBeforeChange models.Conve
 	if rows, _ := result.RowsAffected(); rows == 0 {
 		return false, nil
 	}
+
+	return true, c.afterConversationStatusChange(conversationBeforeChange, status, snoozeUntil, actor)
+}
+
+func (c *Manager) afterConversationStatusChange(conversationBeforeChange models.Conversation, status string, snoozeUntil time.Time, actor umodels.User) error {
+	uuid := conversationBeforeChange.UUID
+	oldStatus := conversationBeforeChange.Status.String
 
 	// Stamps a just-resolved resolution SLA immediately and recomputes the cached deadline.
 	if err := c.slaStore.EvaluateConversationSLA(conversationBeforeChange.ID); err != nil {
@@ -1265,7 +1316,7 @@ func (c *Manager) updateConversationStatus(conversationBeforeChange models.Conve
 
 	// Record the status change as an activity.
 	if err := c.RecordStatusChange(status, uuid, actor); err != nil {
-		return true, envelope.NewError(envelope.GeneralError, c.i18n.T("globals.messages.somethingWentWrong"), nil)
+		return envelope.NewError(envelope.GeneralError, c.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
 
 	agentData := map[string]any{"status": status}
@@ -1313,7 +1364,7 @@ func (c *Manager) updateConversationStatus(conversationBeforeChange models.Conve
 		"status_category": conversation.StatusCategory.String,
 	})
 
-	return true, nil
+	return nil
 }
 
 // SetConversationTags sets the tags associated with a conversation.

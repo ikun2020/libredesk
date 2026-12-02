@@ -259,7 +259,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		if err == nil {
 			if fresh.AssignedUserID.Valid && int(fresh.AssignedUserID.Int) == assistant.UserID &&
 				!nonActionableCategories[fresh.StatusCategory.String] && !fresh.LastInteractionAt.Time.After(inbound.CreatedAt) {
-				m.resolve(fresh, assistant)
+				m.resolve(fresh, assistant, inbound.ID)
 			}
 			return
 		}
@@ -417,7 +417,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		}
 	}
 	if outcome.resolved && (answer != "" || turns > 0) {
-		m.resolve(conv, assistant)
+		m.resolve(conv, assistant, inbound.ID)
 		return
 	}
 	if answer == "" {
@@ -427,9 +427,16 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 }
 
 // resolve runs after the reply is queued so the CSAT survey sent on resolve follows the answer.
-func (m *Manager) resolve(conv cmodels.Conversation, assistant models.Assistant) {
-	if err := m.convo.UpdateConversationStatus(conv.UUID, 0, cmodels.StatusResolved, "", m.actorUser(assistant)); err != nil {
+func (m *Manager) resolve(conv cmodels.Conversation, assistant models.Assistant, inboundID int) {
+	resolved, err := m.convo.ResolveAIConversationIfCurrent(conv.UUID, m.actorUser(assistant), inboundID)
+	if err != nil {
 		m.lo.Error("error resolving conversation", "conversation_uuid", conv.UUID, "error", err)
+		return
+	}
+	if !resolved {
+		// A follow-up can commit before its incoming-message hook runs. Keep this
+		// turn's history boundary so our queued reply cannot hide that follow-up.
+		m.enqueue(conv.ID)
 		return
 	}
 	m.recordEvent(assistant.ID, conv.ID, "resolve")

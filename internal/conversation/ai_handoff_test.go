@@ -34,7 +34,7 @@ func (s handoffAssignmentUsers) GetAgentCachedOrLoad(id int) (umodels.User, erro
 func TestAIHandoffAssignment(t *testing.T) {
 	db := testutil.NewDB(t, "ai_handoff_assignment")
 	logger := logf.New(logf.Opts{})
-	m := Manager{lo: &logger, i18n: testutil.NewI18n(t)}
+	m := Manager{db: db, lo: &logger, i18n: testutil.NewI18n(t)}
 	if err := dbutil.ScanSQLFile("queries.sql", &m.q, db, efs); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestAIHandoffAssignment(t *testing.T) {
 	}
 	changeStatus := func(t *testing.T, uuid, status string) {
 		t.Helper()
-		if _, err := m.q.UpdateConversationStatus.Exec(uuid, status, time.Now().Add(time.Hour), nil, nil, nil); err != nil {
+		if _, err := m.q.UpdateConversationStatus.Exec(uuid, status, time.Now().Add(time.Hour), nil, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -273,5 +273,90 @@ func TestAIHandoffAssignment(t *testing.T) {
 			t.Fatalf("stale handoff returned %v, want %v", err, sql.ErrNoRows)
 		}
 		checkAssignment(t, uuid, assistantUserID, "false")
+	})
+
+	t.Run("resolution checks the latest visible customer message under the assignment lock", func(t *testing.T) {
+		uuid := newConversation(t, assistantUserID)
+		assistant := umodels.User{ID: assistantUserID, Type: umodels.UserTypeAIAssistant}
+		const insert = `INSERT INTO conversation_messages (conversation_id, sender_id, sender_type, type, status, private, meta, created_at)
+			SELECT id, $2, $3, $4, 'received', $5, $6, '2026-01-01T00:00:00Z' FROM conversations WHERE uuid = $1 RETURNING id`
+		first := insertID(insert, uuid, contactID, "contact", "incoming", false, "{}")
+		// Leave the newer message uncommitted, before any post-insert conversation hooks.
+		pending, err := db.Beginx()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pending.Rollback()
+		var latest int
+		if err := pending.Get(&latest, insert, uuid, contactID, "contact", "incoming", false, "{}"); err != nil {
+			t.Fatal(err)
+		}
+		var inserterPID int
+		if err := pending.Get(&inserterPID, "SELECT pg_backend_pid()"); err != nil {
+			t.Fatal(err)
+		}
+		type resolveResult struct {
+			changed bool
+			err     error
+		}
+		done := make(chan resolveResult, 1)
+		go func() {
+			changed, err := m.ResolveAIConversationIfCurrent(uuid, assistant, first)
+			done <- resolveResult{changed, err}
+		}()
+		// Commit only after the resolver has actually reached the conflicting row lock.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			var blocked bool
+			if err := db.Get(&blocked, `SELECT EXISTS (
+				SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))`, inserterPID); err != nil {
+				t.Fatal(err)
+			}
+			if blocked {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("resolver did not wait for the pending customer message")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if err := pending.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case result := <-done:
+			if result.changed || result.err != nil {
+				t.Fatalf("resolve after customer commit = %+v", result)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("resolver did not finish after customer commit")
+		}
+		skipResolve := func(inboundID int) {
+			t.Helper()
+			if changed, err := m.ResolveAIConversationIfCurrent(uuid, assistant, inboundID); err != nil || changed {
+				t.Fatalf("stale resolve changed = %v, err = %v", changed, err)
+			}
+		}
+		assign(t, uuid, humanID, false, false, true, 1)
+		skipResolve(latest)
+		assign(t, uuid, assistantUserID, false, true, false, 1)
+		changeStatus(t, uuid, models.StatusSnoozed)
+		skipResolve(latest)
+		changeStatus(t, uuid, models.StatusClosed)
+		skipResolve(latest)
+		changeStatus(t, uuid, models.StatusOpen)
+
+		insertID(insert, uuid, assistantUserID, "agent", "outgoing", false, "{}")
+		insertID(insert, uuid, contactID, "contact", "incoming", true, "{}")
+		insertID(insert, uuid, contactID, "contact", "incoming", false, `{"is_csat":true}`)
+		insertID(insert, uuid, contactID, "contact", "incoming", false, `{"continuity_email":true}`)
+		insertID(insert, uuid, contactID, "contact", "incoming", false, `{"recalled_at":"2026-01-01T00:00:01Z"}`)
+		res, err := m.q.UpdateConversationStatus.Exec(uuid, models.StatusResolved, time.Time{}, nil, nil, nil, latest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows, err := res.RowsAffected(); err != nil || rows != 1 {
+			t.Fatalf("current resolve affected %d rows, err = %v", rows, err)
+		}
 	})
 }

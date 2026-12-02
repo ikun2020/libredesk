@@ -11,6 +11,7 @@ import (
 	aimodels "github.com/abhinavxd/libredesk/internal/ai/models"
 	"github.com/abhinavxd/libredesk/internal/aiagent/models"
 	"github.com/abhinavxd/libredesk/internal/attachment"
+	"github.com/abhinavxd/libredesk/internal/conversation"
 	cmodels "github.com/abhinavxd/libredesk/internal/conversation/models"
 	"github.com/abhinavxd/libredesk/internal/stringutil"
 	"github.com/abhinavxd/libredesk/internal/testutil"
@@ -212,6 +213,51 @@ func TestArticleCitationHTML(t *testing.T) {
 	}
 	if got := numberedCitationText("JWT.[[cite:12]] Logout.[[cite:34]][[cite:999]]", []int{12, 34}); got != "JWT.(1) Logout.(2)" {
 		t.Fatalf("unexpected preview: %q", got)
+	}
+}
+
+func TestResolveRequeuesFollowUpBeforeItsHookRuns(t *testing.T) {
+	db := testutil.NewDB(t, "ai_resolve_delayed_hook")
+	lo := logf.New(logf.Opts{})
+	convo, err := conversation.New(nil, testutil.NewI18n(t), nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, conversation.Opts{DB: db, Lo: &lo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertID := func(query string, args ...any) int {
+		t.Helper()
+		var id int
+		if err := db.Get(&id, query, args...); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	contactID := insertID("INSERT INTO users (type, first_name, last_name) VALUES ('contact', 'Visitor', '') RETURNING id")
+	assistant := models.Assistant{UserID: insertID("INSERT INTO users (type, first_name, last_name) VALUES ('ai_assistant', 'AI', '') RETURNING id")}
+	inboxID := insertID("INSERT INTO inboxes (name, channel) VALUES ('Chat', 'livechat') RETURNING id")
+	var conv cmodels.Conversation
+	if err := db.QueryRow(`INSERT INTO conversations (contact_id, inbox_id, assigned_user_id, status_id)
+		VALUES ($1, $2, $3, (SELECT id FROM conversation_statuses WHERE name = 'Open')) RETURNING id, uuid`,
+		contactID, inboxID, assistant.UserID).Scan(&conv.ID, &conv.UUID); err != nil {
+		t.Fatal(err)
+	}
+	const incoming = `INSERT INTO conversation_messages (conversation_id, sender_id, sender_type, type, status, text_content)
+		VALUES ($1, $2, 'contact', 'incoming', 'received', $3) RETURNING id`
+	handled := insertID(incoming, conv.ID, contactID, "That worked, thanks")
+	insertID(incoming, conv.ID, contactID, "I have another question")
+
+	// The second message is committed but its hook has not marked this turn pending yet.
+	m := &Manager{convo: convo, lo: &lo, queue: make(chan int, 1), inflight: map[int]bool{conv.ID: true},
+		pending: map[int]bool{}, lastSeen: map[int]int{conv.ID: handled}}
+	m.resolve(conv, assistant, handled)
+	m.markDone(conv.ID)
+	select {
+	case id := <-m.queue:
+		if id != conv.ID || m.lastSeen[id] != handled {
+			t.Fatalf("queued %d with history boundary %d, want %d and %d", id, m.lastSeen[id], conv.ID, handled)
+		}
+	default:
+		t.Fatal("follow-up was not scheduled")
 	}
 }
 
