@@ -404,6 +404,7 @@ type queries struct {
 	GetCSATMessages                    *sqlx.Stmt `query:"get-csat-messages"`
 	GetMessages                        string     `query:"get-messages"`
 	GetContactUnreadPreviewMessages    *sqlx.Stmt `query:"get-contact-unread-preview-messages"`
+	DismissContactReplyPreview         *sqlx.Stmt `query:"dismiss-contact-reply-preview"`
 	GetOutgoingPendingMessages         *sqlx.Stmt `query:"get-outgoing-pending-messages"`
 	GetMessageSourceIDs                *sqlx.Stmt `query:"get-message-source-ids"`
 	GetPreviousMessages                *sqlx.Stmt `query:"get-previous-messages"`
@@ -706,6 +707,26 @@ func (c *Manager) MarkAsUnread(uuid string, userID int) (models.ConversationRead
 // UpdateConversationContactLastSeen marks the conversation as seen without changing the sending device.
 func (c *Manager) UpdateConversationContactLastSeen(uuid string) error {
 	return c.updateConversationContactLastSeen(uuid, "")
+}
+
+func (c *Manager) DismissContactReplyPreview(conversation models.Conversation, messageUUID string) error {
+	var watermark struct {
+		CreatedAt time.Time `db:"created_at"`
+		MessageID int64     `db:"message_id"`
+	}
+	err := c.q.DismissContactReplyPreview.Get(&watermark, conversation.UUID, conversation.ContactID, conversation.InboxID, messageUUID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return envelope.NewError(envelope.NotFoundError, c.i18n.T("globals.messages.notFound"), nil)
+	}
+	if err != nil {
+		c.lo.Error("error dismissing contact reply preview", "conversation_uuid", conversation.UUID, "error", err)
+		return envelope.NewError(envelope.GeneralError, c.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+	c.BroadcastConversationToWidget(conversation.UUID, conversation.ContactID, conversation.InboxID, map[string]any{
+		"reply_preview_dismissed_through":    watermark.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"reply_preview_dismissed_message_id": watermark.MessageID,
+	})
+	return nil
 }
 
 func (c *Manager) updateConversationContactLastSeen(uuid, userAgent string) error {

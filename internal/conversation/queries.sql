@@ -499,6 +499,10 @@ WHERE c.contact_id = $1
   AND c.inbox_id = $2
   AND inb.deleted_at IS NULL
   AND m.created_at > COALESCE(c.contact_last_seen_at, c.created_at)
+  AND (m.created_at, m.id) > (
+      COALESCE((c.meta->>'reply_preview_dismissed_through')::timestamptz, '-infinity'::timestamptz),
+      COALESCE((c.meta->>'reply_preview_dismissed_message_id')::bigint, 0)
+  )
   AND m.type = 'outgoing'
   AND m.private = false
   AND m.meta->>'recalled_at' IS NULL
@@ -534,16 +538,33 @@ SELECT
     COALESCE(lis.last_name, '') AS "last_message.author.last_name",
     COALESCE(lis.avatar_url, '') AS "last_message.author.avatar_url",
     COALESCE(c.last_interaction_sender::TEXT, '') AS "last_message.author.type",
-    (SELECT CASE WHEN COUNT(*) > 9 THEN 10 ELSE COUNT(*) END
-     FROM (
-         SELECT 1 FROM conversation_messages unread
-         WHERE unread.conversation_id = c.id
-           AND unread.created_at > COALESCE(c.contact_last_seen_at, c.created_at)
-           AND unread.type = 'outgoing'
-           AND unread.private = false
-           AND unread.meta->>'recalled_at' IS NULL
-         LIMIT 10
-     ) t) AS unread_message_count,
+    (SELECT COUNT(*) FROM (
+        SELECT 1 FROM conversation_messages unread
+        WHERE unread.conversation_id = c.id
+          AND unread.created_at > COALESCE(c.contact_last_seen_at, c.created_at)
+          AND unread.type = 'outgoing'
+          AND unread.private = false
+          AND unread.meta->>'recalled_at' IS NULL
+        LIMIT 10
+    ) unread) AS unread_message_count,
+    (SELECT COUNT(*) FROM (
+        SELECT 1 FROM conversation_messages m
+        JOIN users author ON m.sender_id = author.id
+        WHERE m.conversation_id = c.id
+          AND m.created_at > COALESCE(c.contact_last_seen_at, c.created_at)
+          AND (m.created_at, m.id) > (
+              COALESCE((c.meta->>'reply_preview_dismissed_through')::timestamptz, '-infinity'::timestamptz),
+              COALESCE((c.meta->>'reply_preview_dismissed_message_id')::bigint, 0)
+          )
+          AND m.type = 'outgoing'
+          AND m.private = false
+          AND m.meta->>'recalled_at' IS NULL
+          AND author.type IN ('agent', 'ai_assistant')
+          AND COALESCE(m.meta->>'continuity_email', 'false') <> 'true'
+        LIMIT 10
+    ) unread) AS notification_unread_message_count,
+    (c.meta->>'reply_preview_dismissed_through')::timestamptz AS reply_preview_dismissed_through,
+    COALESCE((c.meta->>'reply_preview_dismissed_message_id')::bigint, 0) AS reply_preview_dismissed_message_id,
     COALESCE(au.availability_status::TEXT, '') as "assignee.availability_status",
     au.avatar_url as "assignee.avatar_url",
     COALESCE(au.first_name, '') as "assignee.first_name",
@@ -648,6 +669,27 @@ SET contact_last_seen_at = NOW(),
     END
 WHERE uuid = $1
 RETURNING contact_last_seen_at;
+
+-- name: dismiss-contact-reply-preview
+UPDATE conversations AS c
+SET meta = CASE
+    WHEN (m.created_at, m.id) > (
+        COALESCE((c.meta->>'reply_preview_dismissed_through')::timestamptz, '-infinity'::timestamptz),
+        COALESCE((c.meta->>'reply_preview_dismissed_message_id')::bigint, 0)
+    ) THEN COALESCE(c.meta, '{}'::jsonb) || jsonb_build_object(
+        'reply_preview_dismissed_through', m.created_at, 'reply_preview_dismissed_message_id', m.id
+    ) ELSE c.meta
+END
+FROM conversation_messages m
+JOIN users author ON author.id = m.sender_id
+WHERE c.uuid = $1 AND c.contact_id = $2 AND c.inbox_id = $3
+  AND m.uuid = $4 AND m.conversation_id = c.id
+  AND m.type = 'outgoing' AND m.private = false
+  AND m.meta->>'recalled_at' IS NULL
+  AND author.type IN ('agent', 'ai_assistant')
+  AND COALESCE(m.meta->>'continuity_email', 'false') <> 'true'
+RETURNING (c.meta->>'reply_preview_dismissed_through')::timestamptz AS created_at,
+    (c.meta->>'reply_preview_dismissed_message_id')::bigint AS message_id;
 
 -- name: update-conversation-assigned-team
 UPDATE conversations

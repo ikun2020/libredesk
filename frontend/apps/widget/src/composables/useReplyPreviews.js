@@ -3,9 +3,17 @@ import { useI18n } from 'vue-i18n'
 import { useWidgetStore } from '@widget/store/widget.js'
 import { useChatStore } from '@widget/store/chat.js'
 import { useUserStore } from '@widget/store/user.js'
+import { compareMessageEditTimes } from '@shared-ui/utils/message-edits.js'
 import { getTextFromHTML } from '@shared-ui/utils/string.js'
 
 const parentOrigin = () => new URLSearchParams(window.location.search).get('parent_origin')
+
+function isAfterDismissal(conversation, message) {
+  const through = conversation.reply_preview_dismissed_through
+  if (!through) return true
+  const order = compareMessageEditTimes(message.created_at, through)
+  return order > 0 || (order === 0 && message.id > conversation.reply_preview_dismissed_message_id)
+}
 
 export function useReplyPreviews() {
   const widget = useWidgetStore()
@@ -24,17 +32,21 @@ export function useReplyPreviews() {
         .flatMap((conversation) =>
           (conversation.unread_messages?.length
             ? conversation.unread_messages
-            : [conversation.last_message]
+            : conversation.notification_unread_message_count === undefined ? [conversation.last_message] : []
           ).map((message) => ({ conversation, message }))
         )
-        .filter(({ message }) => ['agent', 'ai_assistant'].includes(message?.author?.type))
-        .sort((a, b) => new Date(b.message.created_at) - new Date(a.message.created_at))
+        .filter(({ conversation, message }) =>
+          ['agent', 'ai_assistant'].includes(message?.author?.type) && isAfterDismissal(conversation, message)
+        )
+        .sort((a, b) => compareMessageEditTimes(b.message.created_at, a.message.created_at) || (b.message.id || 0) - (a.message.id || 0))
         .slice(0, 3)
         .map(({ conversation, message }) => {
           const author = message.author || {}
           return {
             conversation: conversation.uuid,
             key: message.uuid || `${conversation.uuid}:${message.created_at}`,
+            createdAt: message.created_at,
+            messageId: message.id,
             name:
               [author.first_name, author.last_name].filter(Boolean).join(' ') ||
               widget.config.brand_name,
@@ -55,6 +67,7 @@ export function useReplyPreviews() {
           type: 'REPLY_PREVIEWS',
           identity: String(user.userID || 'visitor'),
           previews,
+          notificationCount: previews.length,
           labels: {
             openChat: t('globals.messages.openChat'),
             closeChat: t('globals.messages.closeChat'),

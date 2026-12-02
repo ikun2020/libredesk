@@ -6,7 +6,7 @@ import { useChatStore } from './chat.js'
 import { useUserStore } from './user.js'
 
 vi.mock('@widget/api/index.js', () => ({
-  default: { getChatConversation: vi.fn(), getOlderChatMessages: vi.fn() },
+  default: { getChatConversation: vi.fn(), getOlderChatMessages: vi.fn(), getChatConversations: vi.fn() },
   setApiSessionToken: vi.fn()
 }))
 
@@ -109,6 +109,43 @@ test('reloads a snapshot that raced a recall', async () => {
   expect(await loaded).toBe(true)
   expect(api.getChatConversation).toHaveBeenCalledTimes(2)
   expect(chat.getCurrentConversationMessages).toEqual([latest])
+})
+
+test('a dismissal update invalidates stale unread snapshots and cannot move backward', async () => {
+  const dismissal = {
+    uuid: conversationUUID,
+    reply_preview_dismissed_through: second,
+    reply_preview_dismissed_message_id: 2
+  }
+  const response = (conversation) => ({ data: { data: [conversation] } })
+  const stale = { ...chat.conversations[0] }
+  let resolveOldResponse
+  api.getChatConversations
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveOldResponse = resolve }))
+    .mockResolvedValueOnce(response({ ...stale, ...dismissal }))
+
+  const loaded = chat.fetchConversations(true, true)
+  chat.updateCurrentConversation(dismissal)
+  chat.updateCurrentConversation({ ...dismissal, reply_preview_dismissed_message_id: 1 })
+  expect(chat.conversations[0].reply_preview_dismissed_message_id).toBe(2)
+  resolveOldResponse(response(stale))
+
+  expect(await loaded).toBe(true)
+  expect(api.getChatConversations).toHaveBeenCalledTimes(2)
+  expect(chat.conversations[0]).toMatchObject({ ...dismissal, unread_message_count: 2 })
+})
+
+test('keeps a new reply inside the preview limit when replies share a millisecond', () => {
+  chat.conversations[0].unread_messages = [
+    { ...latest, id: 3, created_at: edited },
+    { ...latest, id: 2, created_at: edited },
+    { ...original, id: 1, created_at: outdated }
+  ]
+  const newest = { ...latest, id: 4, created_at: edited }
+
+  chat.updateConversationListLastMessage(conversationUUID, newest, true)
+
+  expect(chat.conversations[0].unread_messages.map(({ id }) => id)).toEqual([4, 3, 2])
 })
 
 test('clears cached history when all messages were recalled while disconnected', async () => {

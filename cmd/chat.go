@@ -28,6 +28,7 @@ import (
 	"github.com/abhinavxd/libredesk/internal/stringutil"
 	umodels "github.com/abhinavxd/libredesk/internal/user/models"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/valyala/fasthttp"
 	"github.com/volatiletech/null/v9"
@@ -399,6 +400,27 @@ func handleChatUpdateLastSeen(r *fastglue.Request) error {
 		return sendErrorEnvelope(r, err)
 	}
 
+	return r.SendEnvelope(true)
+}
+
+func handleChatDismissReplyPreview(r *fastglue.Request) error {
+	app := r.Context.(*App)
+	conversationUUID := r.RequestCtx.UserValue("uuid").(string)
+	var request struct {
+		MessageUUID string `json:"message_uuid"`
+	}
+	decodeError := r.Decode(&request, "json")
+	messageUUID, err := uuid.Parse(request.MessageUUID)
+	if decodeError != nil || err != nil || messageUUID == uuid.Nil || uuid.Validate(conversationUUID) != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, app.i18n.T("globals.messages.somethingWentWrong"), nil, envelope.InputError)
+	}
+	_, conversation, err := getContactConversation(r, conversationUUID)
+	if err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+	if err := app.conversation.DismissContactReplyPreview(conversation, messageUUID.String()); err != nil {
+		return sendErrorEnvelope(r, err)
+	}
 	return r.SendEnvelope(true)
 }
 

@@ -101,16 +101,19 @@ type LastChatMessage struct {
 }
 
 type ChatConversation struct {
-	ContactLastSeenAt  time.Time         `db:"contact_last_seen_at" json:"contact_last_seen_at"`
-	CreatedAt          time.Time         `db:"created_at" json:"created_at"`
-	UUID               string            `db:"uuid" json:"uuid"`
-	Subject            string            `db:"subject" json:"subject"`
-	Status             string            `db:"status" json:"status"`
-	StatusCategory     string            `db:"status_category" json:"status_category"`
-	LastChatMessage    LastChatMessage   `db:"last_message" json:"last_message"`
-	UnreadMessages     []ChatMessage     `db:"-" json:"unread_messages,omitempty"`
-	UnreadMessageCount int               `db:"unread_message_count" json:"unread_message_count"`
-	Assignee           *umodels.ChatUser `db:"assignee" json:"assignee"`
+	ContactLastSeenAt              time.Time         `db:"contact_last_seen_at" json:"contact_last_seen_at"`
+	CreatedAt                      time.Time         `db:"created_at" json:"created_at"`
+	UUID                           string            `db:"uuid" json:"uuid"`
+	Subject                        string            `db:"subject" json:"subject"`
+	Status                         string            `db:"status" json:"status"`
+	StatusCategory                 string            `db:"status_category" json:"status_category"`
+	LastChatMessage                LastChatMessage   `db:"last_message" json:"last_message"`
+	UnreadMessages                 []ChatMessage     `db:"-" json:"unread_messages,omitempty"`
+	UnreadMessageCount             int               `db:"unread_message_count" json:"unread_message_count"`
+	NotificationUnreadMessageCount *int              `db:"notification_unread_message_count" json:"notification_unread_message_count,omitempty"`
+	ReplyPreviewDismissedThrough   *time.Time        `db:"reply_preview_dismissed_through" json:"reply_preview_dismissed_through,omitempty"`
+	ReplyPreviewDismissedMessageID int64             `db:"reply_preview_dismissed_message_id" json:"reply_preview_dismissed_message_id,omitempty"`
+	Assignee                       *umodels.ChatUser `db:"assignee" json:"assignee"`
 }
 
 type ChatMessage struct {

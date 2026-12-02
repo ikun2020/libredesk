@@ -80,7 +80,7 @@ export const useChatStore = defineStore('chat', () => {
     if (incrementUnread) {
       conv.unread_message_count = (conv.unread_message_count || 0) + 1
       conv.unread_messages = [...(conv.unread_messages || []), message]
-        .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+        .sort((a, b) => compareMessageEditTimes(b.created_at, a.created_at) || (b.id || 0) - (a.id || 0))
         .slice(0, 3)
     }
   }
@@ -359,16 +359,17 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   const updateCurrentConversation = (data) => {
+    const conversation = conversations.value?.find(({ uuid }) => uuid === data.uuid)
+    if (data.reply_preview_dismissed_through) {
+      const order = compareMessageEditTimes(data.reply_preview_dismissed_through, conversation?.reply_preview_dismissed_through)
+      if (order < 0 || (order === 0 && data.reply_preview_dismissed_message_id <= conversation.reply_preview_dismissed_message_id)) return
+      messageUpdateVersion++
+    }
+
     if (currentConversation.value?.uuid === data.uuid) {
       deepMerge(currentConversation.value, data)
     }
-
-    if (conversations.value && Array.isArray(conversations.value)) {
-      const index = conversations.value.findIndex((c) => c.uuid === data.uuid)
-      if (index >= 0) {
-        deepMerge(conversations.value[index], data)
-      }
-    }
+    if (conversation) deepMerge(conversation, data)
   }
 
   const addConversationToList = (conversation) => {
