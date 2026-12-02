@@ -919,7 +919,8 @@ func (c *Manager) updateConversationUserAssignee(uuid string, assigneeID int, ac
 
 	prev, prevErr := c.GetConversationListItem(uuid)
 	isAI := assignee.Type == umodels.UserTypeAIAssistant
-	result, err := c.q.UpdateConversationAssignedUser.Exec(uuid, assigneeID, isAI && automated, isAI && !automated)
+	manualHumanAssignment := !automated && assignee.Type == umodels.UserTypeAgent
+	result, err := c.q.UpdateConversationAssignedUser.Exec(uuid, assigneeID, isAI && automated, isAI && !automated, manualHumanAssignment)
 	if err != nil {
 		c.lo.Error("error updating conversation assignee", "uuid", uuid, "error", err)
 		return envelope.NewError(envelope.GeneralError, c.i18n.T("globals.messages.somethingWentWrong"), nil)

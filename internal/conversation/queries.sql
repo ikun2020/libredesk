@@ -584,10 +584,18 @@ WHERE uuid = NULLIF($1, '')::uuid;
 
 -- name: update-conversation-assigned-user
 -- $3 protects automatic AI assignments, $4 marks an explicit assignment back to AI.
+-- $5 protects an active conversation when an agent manually takes over from AI.
 -- Older transfers without a flag only count if they happened after the previous round ended.
 UPDATE conversations
 SET assigned_user_id = $2,
-    meta = CASE WHEN $4::boolean THEN meta || '{"ai_handoff": false}'::jsonb ELSE meta END,
+    meta = CASE
+        WHEN $4::boolean THEN meta || '{"ai_handoff": false}'::jsonb
+        WHEN $5::boolean
+          AND status_id NOT IN (SELECT id FROM conversation_statuses WHERE category = 'resolved')
+          AND EXISTS (SELECT 1 FROM users WHERE id = conversations.assigned_user_id AND type = 'ai_assistant')
+        THEN meta || '{"ai_handoff": true}'::jsonb
+        ELSE meta
+    END,
     updated_at = NOW()
 WHERE uuid = $1 AND assigned_user_id IS DISTINCT FROM $2
   AND NOT ($3::boolean AND COALESCE((meta->'ai_handoff') = 'true'::jsonb, EXISTS (

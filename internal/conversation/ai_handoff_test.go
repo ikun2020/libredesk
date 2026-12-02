@@ -66,15 +66,22 @@ func TestAIHandoffAssignment(t *testing.T) {
 		}
 		return uuid
 	}
-	assign := func(t *testing.T, uuid string, assigneeID int, blockAutomaticAI, resumeAI bool, wantRows int64) {
+	assign := func(t *testing.T, uuid string, assigneeID int, blockAutomaticAI, resumeAI, manualHumanAssignment bool, wantRows int64) {
 		t.Helper()
-		result, err := m.q.UpdateConversationAssignedUser.Exec(uuid, assigneeID, blockAutomaticAI, resumeAI)
+		result, err := m.q.UpdateConversationAssignedUser.Exec(uuid, assigneeID, blockAutomaticAI, resumeAI, manualHumanAssignment)
 		if err != nil {
 			t.Fatal(err)
 		}
 		rows, err := result.RowsAffected()
 		if err != nil || rows != wantRows {
 			t.Fatalf("assign %d: affected %d rows, error %v, want %d rows", assigneeID, rows, err, wantRows)
+		}
+	}
+	automaticallyAssignAI := func(t *testing.T, uuid string) {
+		t.Helper()
+		action := amodels.RuleAction{Type: amodels.ActionAssignUser, Value: []string{strconv.Itoa(assistantUserID)}}
+		if err := m.ApplyAction(action, models.Conversation{UUID: uuid}, umodels.User{}); err != nil {
+			t.Fatal(err)
 		}
 	}
 	checkAssignment := func(t *testing.T, uuid string, wantAssignee int, wantHandoff string) {
@@ -115,32 +122,70 @@ func TestAIHandoffAssignment(t *testing.T) {
 
 	t.Run("automatic AI stays out after a transfer to the same team", func(t *testing.T) {
 		uuid := newConversation(t, nil)
-		assign(t, uuid, assistantUserID, true, false, 1)
+		assign(t, uuid, assistantUserID, true, false, false, 1)
 
 		handoff(t, uuid)
 
-		action := amodels.RuleAction{Type: amodels.ActionAssignUser, Value: []string{strconv.Itoa(assistantUserID)}}
-		if err := m.ApplyAction(action, models.Conversation{UUID: uuid}, umodels.User{}); err != nil {
-			t.Fatal(err)
-		}
+		automaticallyAssignAI(t, uuid)
 		checkAssignment(t, uuid, 0, "true")
-		assign(t, uuid, humanID, false, false, 1)
-		assign(t, uuid, assistantUserID, true, false, 0)
+		assign(t, uuid, humanID, false, false, false, 1)
+		assign(t, uuid, assistantUserID, true, false, false, 0)
 		checkAssignment(t, uuid, humanID, "true")
-		assign(t, uuid, assistantUserID, false, true, 1)
+		assign(t, uuid, assistantUserID, false, true, false, 1)
 		checkAssignment(t, uuid, assistantUserID, "false")
+	})
+
+	t.Run("automatic AI stays out after a human takes over manually", func(t *testing.T) {
+		uuid := newConversation(t, assistantUserID)
+		assign(t, uuid, humanID, false, false, true, 1)
+		automaticallyAssignAI(t, uuid)
+		checkAssignment(t, uuid, humanID, "true")
+
+		assign(t, uuid, assistantUserID, false, true, false, 1)
+		checkAssignment(t, uuid, assistantUserID, "false")
+	})
+
+	t.Run("automatic assignment to a human does not start a manual takeover", func(t *testing.T) {
+		uuid := newConversation(t, assistantUserID)
+		assign(t, uuid, humanID, false, false, false, 1)
+		checkAssignment(t, uuid, humanID, "")
+		assign(t, uuid, assistantUserID, true, false, false, 1)
+		checkAssignment(t, uuid, assistantUserID, "")
+	})
+
+	t.Run("manual assignment of an unassigned conversation does not start a takeover", func(t *testing.T) {
+		uuid := newConversation(t, nil)
+		assign(t, uuid, humanID, false, false, true, 1)
+		checkAssignment(t, uuid, humanID, "")
 	})
 
 	for _, status := range []string{models.StatusResolved, models.StatusClosed} {
 		t.Run(status+" ends the handoff protection", func(t *testing.T) {
 			uuid := newConversation(t, assistantUserID)
 			handoff(t, uuid)
-			assign(t, uuid, humanID, false, false, 1)
+			assign(t, uuid, humanID, false, false, false, 1)
 			changeStatus(t, uuid, status)
 			checkAssignment(t, uuid, humanID, "false")
 			reopen(t, uuid)
-			assign(t, uuid, assistantUserID, true, false, 1)
+			assign(t, uuid, assistantUserID, true, false, false, 1)
 			checkAssignment(t, uuid, assistantUserID, "false")
+		})
+
+		t.Run(status+" resets manual takeover for the next round", func(t *testing.T) {
+			uuid := newConversation(t, assistantUserID)
+			assign(t, uuid, humanID, false, false, true, 1)
+			checkAssignment(t, uuid, humanID, "true")
+			changeStatus(t, uuid, status)
+			reopen(t, uuid)
+			assign(t, uuid, assistantUserID, true, false, false, 1)
+			checkAssignment(t, uuid, assistantUserID, "false")
+		})
+
+		t.Run("manual assignment in "+status+" does not start a takeover", func(t *testing.T) {
+			uuid := newConversation(t, assistantUserID)
+			changeStatus(t, uuid, status)
+			assign(t, uuid, humanID, false, false, true, 1)
+			checkAssignment(t, uuid, humanID, "false")
 		})
 
 		t.Run("reopening an existing "+status+" conversation releases its old handoff", func(t *testing.T) {
@@ -151,7 +196,7 @@ func TestAIHandoffAssignment(t *testing.T) {
 				t.Fatal(err)
 			}
 			reopen(t, uuid)
-			assign(t, uuid, assistantUserID, true, false, 1)
+			assign(t, uuid, assistantUserID, true, false, false, 1)
 			checkAssignment(t, uuid, assistantUserID, "false")
 		})
 	}
@@ -159,10 +204,10 @@ func TestAIHandoffAssignment(t *testing.T) {
 	t.Run("snoozing and reopening keeps the human handoff", func(t *testing.T) {
 		uuid := newConversation(t, assistantUserID)
 		handoff(t, uuid)
-		assign(t, uuid, humanID, false, false, 1)
+		assign(t, uuid, humanID, false, false, false, 1)
 		changeStatus(t, uuid, models.StatusSnoozed)
 		reopen(t, uuid)
-		assign(t, uuid, assistantUserID, true, false, 0)
+		assign(t, uuid, assistantUserID, true, false, false, 0)
 		checkAssignment(t, uuid, humanID, "true")
 	})
 
@@ -174,7 +219,7 @@ func TestAIHandoffAssignment(t *testing.T) {
 			t.Fatal(err)
 		}
 		changeStatus(t, uuid, models.StatusOpen)
-		assign(t, uuid, assistantUserID, true, false, 1)
+		assign(t, uuid, assistantUserID, true, false, false, 1)
 		checkAssignment(t, uuid, assistantUserID, "false")
 	})
 
@@ -185,11 +230,11 @@ func TestAIHandoffAssignment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		assign(t, uuid, assistantUserID, true, false, 0)
+		assign(t, uuid, assistantUserID, true, false, false, 0)
 		checkAssignment(t, uuid, humanID, "")
-		assign(t, uuid, assistantUserID, false, true, 1)
-		assign(t, uuid, humanID, false, false, 1)
-		assign(t, uuid, assistantUserID, true, false, 1)
+		assign(t, uuid, assistantUserID, false, true, false, 1)
+		assign(t, uuid, humanID, false, false, false, 1)
+		assign(t, uuid, assistantUserID, true, false, false, 1)
 		checkAssignment(t, uuid, assistantUserID, "false")
 	})
 
@@ -202,20 +247,20 @@ func TestAIHandoffAssignment(t *testing.T) {
 		if _, err := db.Exec(`UPDATE conversations SET last_resolved_at = NOW() - INTERVAL '1 hour' WHERE uuid = $1`, uuid); err != nil {
 			t.Fatal(err)
 		}
-		assign(t, uuid, assistantUserID, true, false, 1)
+		assign(t, uuid, assistantUserID, true, false, false, 1)
 		checkAssignment(t, uuid, assistantUserID, "")
 	})
 
 	t.Run("a late handoff cannot unassign a human who has taken over", func(t *testing.T) {
 		uuid := newConversation(t, assistantUserID)
-		assign(t, uuid, humanID, false, false, 1)
+		assign(t, uuid, humanID, false, false, true, 1)
 
 		var assignedTeamID int
 		err := m.q.HandoffConversationToHuman.QueryRow(uuid, assistantUserID, teamID).Scan(&assignedTeamID)
 		if !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("stale handoff returned %v, want %v", err, sql.ErrNoRows)
 		}
-		checkAssignment(t, uuid, humanID, "")
+		checkAssignment(t, uuid, humanID, "true")
 	})
 
 	t.Run("a late handoff cannot mark a resolved conversation", func(t *testing.T) {
