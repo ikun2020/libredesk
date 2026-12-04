@@ -233,7 +233,8 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	if inbound == nil {
 		return
 	}
-	acceptedConfirmation := conv.InboxChannel == inbox.ChannelLiveChat && confirmationAccepted(msgs, assistant.UserID)
+	lastEndedAt := lastConversationEnd(conv)
+	acceptedConfirmation := conv.InboxChannel == inbox.ChannelLiveChat && confirmationAccepted(msgs, assistant.UserID, lastEndedAt)
 	m.mu.Lock()
 	prevSeen, hasPrev := m.lastSeen[convID]
 	m.lastSeen[convID] = msgs[len(msgs)-1].ID
@@ -258,6 +259,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		fresh, err := m.convo.GetConversation(convID, "", "")
 		if err == nil {
 			if fresh.AssignedUserID.Valid && int(fresh.AssignedUserID.Int) == assistant.UserID &&
+				lastConversationEnd(fresh).Equal(lastEndedAt) &&
 				!nonActionableCategories[fresh.StatusCategory.String] && !fresh.LastInteractionAt.Time.After(inbound.CreatedAt) {
 				m.resolve(fresh, assistant, inbound.ID)
 			}
@@ -265,8 +267,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		}
 		m.lo.Error("error checking conversation before applying confirmation", "conversation_uuid", conv.UUID, "error", err)
 	}
-	// Turn cap is per engagement (since the assistant was last assigned), so a human reassigning a
-	// capped conversation to the assistant gives it a fresh budget instead of bouncing straight back.
+	// Reassignment and resolution start a fresh reply budget without clearing the chat history.
 	var turns int
 	if err := m.q.CountAITurns.Get(&turns, conv.ID, assistant.UserID); err != nil {
 		m.lo.Error("error counting ai turns", "conversation_id", conv.ID, "error", err)
@@ -359,7 +360,8 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		m.lo.Error("error checking conversation before AI reply", "conversation_uuid", conv.UUID, "error", ferr)
 		return
 	}
-	if !fresh.AssignedUserID.Valid || int(fresh.AssignedUserID.Int) != assistant.UserID || nonActionableCategories[fresh.StatusCategory.String] {
+	if !fresh.AssignedUserID.Valid || int(fresh.AssignedUserID.Int) != assistant.UserID ||
+		nonActionableCategories[fresh.StatusCategory.String] || !lastConversationEnd(fresh).Equal(lastEndedAt) {
 		m.lo.Debug("ai agent conversation changed mid-run, dropping reply", "conversation_uuid", conv.UUID)
 		return
 	}
@@ -661,13 +663,24 @@ func lastIsInboundContact(msgs []cmodels.Message) bool {
 	return last.Type == cmodels.MessageIncoming && last.SenderType == cmodels.SenderTypeContact
 }
 
-// Only a reply immediately after a server-marked confirmation can resolve without calling the model.
-func confirmationAccepted(msgs []cmodels.Message, assistantUserID int) bool {
+func lastConversationEnd(conv cmodels.Conversation) time.Time {
+	last := conv.LastResolvedAt.Time
+	for _, ended := range []time.Time{conv.ResolvedAt.Time, conv.ClosedAt.Time} {
+		if ended.After(last) {
+			last = ended
+		}
+	}
+	return last
+}
+
+// Only a reply to a server-marked confirmation in the current round can resolve without the model.
+func confirmationAccepted(msgs []cmodels.Message, assistantUserID int, lastEndedAt time.Time) bool {
 	if len(msgs) < 2 || !lastIsInboundContact(msgs) {
 		return false
 	}
 	previous, reply := msgs[len(msgs)-2], msgs[len(msgs)-1]
 	if previous.Type != cmodels.MessageOutgoing || previous.SenderID != assistantUserID ||
+		(!lastEndedAt.IsZero() && !previous.CreatedAt.After(lastEndedAt)) ||
 		!messageMetaBool(previous.Meta, "is_confirmation") || len(reply.Attachments) > 0 {
 		return false
 	}

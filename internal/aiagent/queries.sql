@@ -91,17 +91,19 @@ SELECT
   COALESCE((SELECT round((count(*) FILTER (WHERE cr.rating >= 4))::numeric / NULLIF(count(*), 0) * 100, 1) FROM csat_responses cr WHERE cr.rating > 0 AND cr.created_at >= $3 AND cr.created_at < $4 AND EXISTS (
      SELECT 1 FROM conversation_messages m WHERE m.conversation_id = cr.conversation_id AND m.sender_id = $1 AND m.type = 'outgoing' AND m.private = false AND NOT COALESCE((m.meta->>'is_csat')::boolean, false))), 0)::float8 AS csat_positive;
 
--- name: count-ai-turns-since-assignment
--- Counts the assistant's public non-CSAT replies since the last assignment activity.
+-- name: count-ai-turns
+-- Count replies after whichever came later: the last assignment or the last resolution.
 SELECT count(*) FROM conversation_messages
 WHERE conversation_id = $1 AND sender_id = $2 AND type = 'outgoing' AND private = false
   AND NOT COALESCE((meta->>'is_csat')::boolean, false)
   AND NOT COALESCE((meta->>'is_confirmation')::boolean, false)
-  AND created_at > COALESCE((
-    SELECT max(created_at) FROM conversation_messages
-    WHERE conversation_id = $1 AND type = 'activity'
-      AND meta->>'activity_type' IN ('assigned_user_change', 'self_assign')
-  ), to_timestamp(0));
+  AND created_at > GREATEST(
+    to_timestamp(0),
+    (SELECT GREATEST(last_resolved_at, resolved_at, closed_at) FROM conversations WHERE id = $1),
+    (SELECT max(created_at) FROM conversation_messages
+     WHERE conversation_id = $1 AND type = 'activity'
+       AND meta->>'activity_type' IN ('assigned_user_change', 'self_assign'))
+  );
 
 -- name: get-recent-contact-conversations
 SELECT c.uuid, c.reference_number, c.created_at, COALESCE(c.subject, '') AS subject, s.name AS status

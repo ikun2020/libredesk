@@ -46,7 +46,7 @@ type queries struct {
 	GetAllAssistantTools    *sqlx.Stmt `query:"get-all-assistant-tools"`
 	DeleteAssistantTools    *sqlx.Stmt `query:"delete-assistant-tools"`
 	InsertAssistantTool     *sqlx.Stmt `query:"insert-assistant-tool"`
-	CountAITurns            *sqlx.Stmt `query:"count-ai-turns-since-assignment"`
+	CountAITurns            *sqlx.Stmt `query:"count-ai-turns"`
 	GetRecentContactConvos  *sqlx.Stmt `query:"get-recent-contact-conversations"`
 	GetAssistantWindowStats *sqlx.Stmt `query:"get-assistant-window-stats"`
 	GetAssistantExpectation *sqlx.Stmt `query:"get-assistant-expectation-by-user-id"`

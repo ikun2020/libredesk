@@ -80,7 +80,9 @@ func TestLocalizeConfirmation(t *testing.T) {
 
 func TestConfirmationAccepted(t *testing.T) {
 	const assistantUserID = 7
+	neverEnded := time.Time{}
 	previous := cmodels.Message{
+		CreatedAt:   time.Date(2026, time.November, 1, 10, 0, 0, 0, time.UTC),
 		Type:        cmodels.MessageOutgoing,
 		SenderID:    assistantUserID,
 		TextContent: "您的问题已经解决了吗？",
@@ -89,29 +91,35 @@ func TestConfirmationAccepted(t *testing.T) {
 	reply := cmodels.Message{Type: cmodels.MessageIncoming, SenderType: cmodels.SenderTypeContact}
 	for _, text := range []string{"是", "已解决", " Yes, thanks "} {
 		reply.TextContent = text
-		if !confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID) {
+		if !confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID, neverEnded) {
 			t.Errorf("affirmative reply %q was missed", text)
 		}
 	}
 	for _, text := range []string{"还需要帮助", "是，但是还有一个问题"} {
 		reply.TextContent = text
-		if confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID) {
+		if confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID, neverEnded) {
 			t.Errorf("follow-up %q was treated as confirmation", text)
 		}
 	}
 	reply.TextContent = "是"
-	if confirmationAccepted([]cmodels.Message{reply, previous}, assistantUserID) ||
-		confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID+1) ||
-		confirmationAccepted([]cmodels.Message{reply}, assistantUserID) {
+	if confirmationAccepted([]cmodels.Message{reply, previous}, assistantUserID, neverEnded) ||
+		confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID+1, neverEnded) ||
+		confirmationAccepted([]cmodels.Message{reply}, assistantUserID, neverEnded) {
 		t.Error("resolved without a preceding confirmation from the active assistant")
 	}
+	if confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID, previous.CreatedAt.Add(time.Minute)) {
+		t.Error("resolved using a confirmation from before the last resolution")
+	}
+	if !confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID, previous.CreatedAt.Add(-time.Minute)) {
+		t.Error("did not resolve using a confirmation from the current round")
+	}
 	previous.TextContent = "您还需要帮助吗？"
-	if confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID) {
+	if confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID, neverEnded) {
 		t.Error("resolved after the customer said yes to needing more help")
 	}
 	previous.TextContent = "您的问题已经解决了吗？"
 	previous.Meta = json.RawMessage(`{"suggested_replies":["是","否"]}`)
-	if confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID) {
+	if confirmationAccepted([]cmodels.Message{previous, reply}, assistantUserID, neverEnded) {
 		t.Error("resolved an unrelated yes/no question")
 	}
 }
