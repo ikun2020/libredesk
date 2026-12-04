@@ -674,10 +674,7 @@ func handleChatSendMessage(r *fastglue.Request) error {
 	if req.Message == "" {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, app.i18n.Ts("globals.messages.required", "name", "{globals.terms.message}"), nil, envelope.InputError)
 	}
-	if len(req.Message) > maxChatMessageLength {
-		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, app.i18n.Ts("globals.messages.maxLength", "max", strconv.Itoa(maxChatMessageLength)), nil, envelope.InputError)
-	}
-	if err := validateWidgetVisitorMessage(r, req.Message); err != nil {
+	if err := validateWidgetMessageContent(r, req.Message); err != nil {
 		return sendErrorEnvelope(r, err)
 	}
 
@@ -708,6 +705,14 @@ func handleChatSendMessage(r *fastglue.Request) error {
 	}
 
 	return sendChatMessageResponse(app, r, message.UUID)
+}
+
+func validateWidgetMessageContent(r *fastglue.Request, message string) error {
+	if len(message) > maxChatMessageLength {
+		app := r.Context.(*App)
+		return envelope.NewError(envelope.InputError, app.i18n.Ts("globals.messages.maxLength", "max", strconv.Itoa(maxChatMessageLength)), nil)
+	}
+	return validateWidgetVisitorMessage(r, message)
 }
 
 // Reject the probe keyword in anonymous visitor messages.
@@ -800,6 +805,19 @@ func handleWidgetMediaUpload(r *fastglue.Request) error {
 	}
 	conversationUUID := conversationValues[0]
 
+	var messageText string
+	switch values := form.Value["message"]; len(values) {
+	case 0:
+		// Older clients send an attachment without accompanying text.
+	case 1:
+		messageText = values[0]
+	default:
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, app.i18n.T("errors.parsingRequest"), nil, envelope.InputError)
+	}
+	if err := validateWidgetMessageContent(r, messageText); err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+
 	senderID, conversation, err := getContactConversation(r, conversationUUID)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
@@ -827,7 +845,7 @@ func handleWidgetMediaUpload(r *fastglue.Request) error {
 		Type:             cmodels.MessageIncoming,
 		SenderType:       cmodels.SenderTypeContact,
 		Status:           cmodels.MessageStatusReceived,
-		Content:          "",
+		Content:          messageText,
 		ContentType:      cmodels.ContentTypeText,
 		Private:          false,
 		Attachments:      attachments,

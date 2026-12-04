@@ -3,7 +3,7 @@
     <ReplyButtons
       v-if="quickReplies.length"
       :replies="quickReplies"
-      :disabled="isSending || isUploading"
+      :disabled="isSending || isUploading || !!attachment"
       align="end"
       class="px-2 pb-2"
       @select="sendQuickReply"
@@ -14,6 +14,8 @@
       <div
         class="border border-input rounded-lg bg-background transition-colors duration-150 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring"
         @click.self="focusTextarea"
+        @dragover="handleDragOver"
+        @drop="handleDrop"
       >
         <!-- Textarea Container -->
         <div class="p-2" @click.self="focusTextarea">
@@ -21,6 +23,8 @@
             v-model="newMessage"
             @keydown="handleKeydown"
             @input="handleTyping"
+            @paste="handlePaste"
+            :data-clipboard-image-preview="fileUploadEnabled ? '' : undefined"
             :aria-label="$t('globals.terms.typeMessage')"
             :placeholder="$t('globals.terms.typeMessage')"
             :disabled="isSending || isUploading"
@@ -31,11 +35,20 @@
           ></Textarea>
         </div>
 
+        <AttachmentDraftPreview
+          v-if="attachment"
+          :attachment="attachment"
+          :disabled="isUploading"
+          class="mx-2 mb-2"
+          @remove="clearAttachment"
+        />
+
         <!-- Actions and Send Button -->
         <div class="flex justify-between items-center px-2 pb-2" @click.self="focusTextarea">
           <!-- Message Input Actions (file upload + emoji) -->
           <MessageInputActions
-            :fileUploadEnabled="config.features?.file_upload || false"
+            :fileUploadEnabled="fileUploadEnabled"
+            :canUploadFiles="!attachment"
             :emojiEnabled="config.features?.emoji || false"
             :uploading="isUploading"
             :disabled="isSending || isUploading"
@@ -48,11 +61,13 @@
             type="button"
             @click="sendMessage"
             :aria-label="$t('globals.messages.send')"
+            :aria-busy="isSending || isUploading || undefined"
             size="sm"
             class="h-9 w-9 p-0 rounded-full disabled:opacity-50 disabled:cursor-not-allowed border-0"
-            :disabled="!newMessage.trim() || isUploading || isSending"
+            :disabled="(!newMessage.trim() && !attachment) || isUploading || isSending"
           >
-            <ArrowUp class="w-4 h-4" aria-hidden="true" />
+            <LoaderCircle v-if="attachment && isUploading" class="w-4 h-4 animate-spin" aria-hidden="true" />
+            <ArrowUp v-else class="w-4 h-4" aria-hidden="true" />
           </Button>
         </div>
       </div>
@@ -62,7 +77,7 @@
 
 <script setup>
 import { ref, computed, nextTick, watch, onMounted } from 'vue'
-import { ArrowUp } from 'lucide-vue-next'
+import { ArrowUp, LoaderCircle } from 'lucide-vue-next'
 import { Button } from '@shared-ui/components/ui/button'
 import ReplyButtons from './ReplyButtons.vue'
 import { Textarea } from '@shared-ui/components/ui/textarea'
@@ -72,7 +87,9 @@ import { useUserStore } from '@widget/store/user.js'
 import { handleHTTPError } from '@shared-ui/utils/http.js'
 import { sendWidgetTyping } from '@widget/websocket.js'
 import { useTypingIndicator } from '@shared-ui/composables/useTypingIndicator.js'
+import { useAttachmentDraft } from '@widget/composables/useAttachmentDraft.js'
 import MessageInputActions from './MessageInputActions.vue'
+import AttachmentDraftPreview from './AttachmentDraftPreview.vue'
 import api, { matchesChatInitSession, saveSession, saveSupportSyncSession } from '@widget/api/index.js'
 
 import { useProactiveStore } from '@widget/store/proactive.js'
@@ -94,6 +111,11 @@ const newMessage = computed({
 const isUploading = ref(false)
 const isSending = ref(false)
 const config = computed(() => widgetStore.config)
+const fileUploadEnabled = computed(() => config.value.features?.file_upload ?? false)
+const { attachment, handlePaste, handleDragOver, handleDrop, clearAttachment } =
+  useAttachmentDraft(() => fileUploadEnabled.value && !isSending.value && !isUploading.value)
+watch([draftKey, () => chatStore.drafts, fileUploadEnabled], clearAttachment, { flush: 'sync' })
+
 const quickReplies = computed(() => {
   if (chatStore.currentConversation?.uuid) return []
   const audience = userStore.isVisitor ? config.value.visitors : config.value.users
@@ -122,9 +144,9 @@ const { startTyping, stopTyping } = useTypingIndicator((isTyping) => {
   }
 })
 
-const initChatConversation = async (messageText, files = []) => {
+const initChatConversation = async (messageText, files = [], preserveDraft = false) => {
   const sourceDraftKey = draftKey.value
-  const unsentDraft = files.length ? newMessage.value : ''
+  const unsentDraft = preserveDraft ? newMessage.value : ''
   const sourceDrafts = chatStore.drafts
   const sourceSessionToken = userStore.userSessionToken
   const sourceConversation = chatStore.currentConversation
@@ -136,7 +158,7 @@ const initChatConversation = async (messageText, files = []) => {
   // Identity resets replace drafts even when an anonymous session has no token.
   // A completed upload must not restore the previous identity after a reset.
   const data = resp.data.data
-  if (chatStore.drafts !== sourceDrafts || !matchesChatInitSession(userStore, sourceSessionToken, data)) return
+  if (chatStore.drafts !== sourceDrafts || !matchesChatInitSession(userStore, sourceSessionToken, data)) return false
   const {
     conversation,
     identity_provider,
@@ -173,6 +195,7 @@ const initChatConversation = async (messageText, files = []) => {
     chatStore.replaceMessages(messages, data)
   }
   if (proactive.pending === sourceDelivery) proactive.replied()
+  return true
 }
 
 const sendMessageToConversation = async (conversationUUID, messageText, tempMessageID) => {
@@ -198,6 +221,11 @@ const sendMessageToConversation = async (conversationUUID, messageText, tempMess
 }
 
 const sendMessage = async () => {
+  if (attachment.value) {
+    await sendAttachmentDraft()
+    return
+  }
+
   // Empty or already sending?
   if (!newMessage.value.trim() || isSending.value || isUploading.value) return
 
@@ -247,12 +275,12 @@ const sendMessage = async () => {
 }
 
 const sendQuickReply = (reply) => {
-  if (isSending.value || isUploading.value) return
+  if (isSending.value || isUploading.value || attachment.value) return
   newMessage.value = reply
   sendMessage()
 }
 
-defineExpose({ sendQuickReply })
+defineExpose({ sendQuickReply, handleDragOver, handleDrop })
 
 // Handle typing events
 const handleTyping = () => {
@@ -261,16 +289,16 @@ const handleTyping = () => {
 
 // Handle Enter vs Shift+Enter for new lines
 const handleKeydown = (event) => {
-  if (event.key === 'Enter' && !event.shiftKey) {
+  if (event.key === 'Enter' && !event.shiftKey && !attachment.value) {
     event.preventDefault()
     sendMessage()
   }
 }
 
 // File upload handler
-const handleFileUpload = async (files) => {
-  if (!config.value.features?.file_upload || !files?.length || isUploading.value || isSending.value)
-    return
+const handleFileUpload = async (files, messageText = '', preserveDraft = true) => {
+  if (!fileUploadEnabled.value || !files?.length || isUploading.value || isSending.value)
+    return false
 
   const selectedFiles = Array.from(files)
   const conversationUUID = chatStore.currentConversation?.uuid
@@ -283,7 +311,7 @@ const handleFileUpload = async (files) => {
 
   const trimmedFileNames =
     fileNames.length > 40 ? fileNames.slice(0, 40).trimEnd() + '...' : fileNames
-  const pendingMessage = `${trimmedFileNames}`
+  const pendingMessage = messageText || trimmedFileNames
   const tempMessageID = conversationUUID
     ? chatStore.addPendingMessage(
         conversationUUID,
@@ -296,28 +324,45 @@ const handleFileUpload = async (files) => {
 
   try {
     if (!conversationUUID) {
-      await initChatConversation('', selectedFiles)
-      return
+      return await initChatConversation(messageText, selectedFiles, preserveDraft)
     }
 
-    const resp = await api.uploadMedia(conversationUUID, selectedFiles)
-    if (sourceDrafts !== chatStore.drafts) return
+    const resp = messageText
+      ? await api.uploadMedia(conversationUUID, selectedFiles, messageText)
+      : await api.uploadMedia(conversationUUID, selectedFiles)
+    if (sourceDrafts !== chatStore.drafts) return false
     if (tempMessageID && resp.data.data) {
       chatStore.replaceMessage(conversationUUID, tempMessageID, resp.data.data)
     }
     if (resp.data.data) {
       chatStore.updateConversationListLastMessage(conversationUUID, resp.data.data)
     }
+    return true
   } catch (error) {
-    if (sourceDrafts !== chatStore.drafts) return
+    if (sourceDrafts !== chatStore.drafts) return false
     // Remove failed upload message
     if (tempMessageID) {
       chatStore.removeMessage(conversationUUID, tempMessageID)
     }
     emit('error', handleHTTPError(error).message)
+    return false
   } finally {
     isUploading.value = false
   }
+}
+
+const sendAttachmentDraft = async () => {
+  const draft = attachment.value
+  const drafts = chatStore.drafts
+  const key = draftKey.value
+  const text = newMessage.value
+  const sent = await handleFileUpload([draft.file], text.trim(), false)
+  if (drafts !== chatStore.drafts) return
+  if (sent) {
+    if (drafts[key] === text) delete drafts[key]
+    if (attachment.value === draft) clearAttachment()
+  }
+  if (draftKey.value === key) focusTextarea()
 }
 
 // Handle emoji selection.

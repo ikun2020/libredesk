@@ -22,6 +22,23 @@ const textFile = (fileName = 'first-file.txt', contents = 'First attachment from
 const selectFile = (file) =>
   cy.widgetBody().find('input[type="file"]').selectFile(file, { force: true })
 
+const screenshotTransfer = (win, base64, name) => {
+  const data = new win.DataTransfer()
+  const bytes = new win.Uint8Array(Cypress.Buffer.from(base64, 'base64'))
+  data.items.add(new win.File([bytes], name, { type: 'image/png' }))
+  return data
+}
+
+const pasteScreenshot = (base64, name) =>
+  cy.widgetBody().find('textarea').then(($textarea) => {
+    const textarea = $textarea[0]
+    const win = textarea.ownerDocument.defaultView
+    const data = screenshotTransfer(win, base64, name)
+    textarea.dispatchEvent(new win.ClipboardEvent('paste', {
+      clipboardData: data, bubbles: true, cancelable: true
+    }))
+  })
+
 const incomingMessages = (uuid) =>
   cy.api('GET', `/api/v1/conversations/${uuid}/messages?type=incoming`)
     .its('body.data.results')
@@ -172,6 +189,63 @@ describe('Live chat first-message attachments', () => {
     cy.widgetBody().find('textarea').should('have.value', draft)
     cy.then(() => incomingMessages(uuid)).should('have.length', 1)
     cy.then(() => assertOnlyConversation(inbox, uuid))
+  })
+
+  it('previews pasted screenshots before sending and keeps a follow-up caption with its image', () => {
+    const caption = 'This follow-up screenshot shows the issue'
+    let inbox
+    let uuid
+    cy.createLivechatInbox(widgetConfig()).then((created) => { inbox = created })
+    cy.intercept('POST', initPath).as('startWithPaste')
+    cy.intercept('POST', '**/api/v1/widget/media/upload').as('sendPastedFollowUp')
+    cy.intercept('POST', '**/api/v1/widget/chat/conversations/*/message').as('sendText')
+    cy.then(() => cy.openWidget(inbox))
+    cy.widgetBody().contains(startText).click()
+
+    cy.readFile('../static/public/launcher-logo.png', 'base64').then((base64) =>
+      pasteScreenshot(base64, 'first-screenshot.png')
+    )
+    cy.widgetBody().find('img[src^="blob:"]').should('be.visible').and('have.prop', 'complete', true)
+    cy.get('@startWithPaste.all').should('have.length', 0)
+    cy.widgetBody().find('button[aria-label="Send"]').click()
+    cy.wait('@startWithPaste').then(({ response }) => {
+      expect(response.statusCode).to.eq(200)
+      uuid = response.body.data.conversation.uuid
+    })
+    cy.widgetBody().find('[data-message-uuid] img[alt="first-screenshot.png"]').should('be.visible')
+    cy.widgetBody().find('img[src^="blob:"]').should('not.exist')
+
+    cy.readFile('../static/public/launcher-logo.png', 'base64').then((base64) => {
+      cy.widgetBody().find('[data-message-uuid]').last().then(($message) => {
+        const message = $message[0]
+        const win = message.ownerDocument.defaultView
+        const data = screenshotTransfer(win, base64, 'dropped-screenshot.png')
+        message.dispatchEvent(new win.DragEvent('drop', {
+          dataTransfer: data, bubbles: true, cancelable: true
+        }))
+      })
+    })
+    cy.widgetBody().find('img[src^="blob:"]').should('be.visible')
+    cy.get('@sendPastedFollowUp.all').should('have.length', 0)
+    cy.widgetBody().find('button[aria-label="Remove"]').click()
+    cy.widgetBody().find('img[src^="blob:"]').should('not.exist')
+
+    cy.widgetBody().find('textarea').type(caption)
+    cy.readFile('../static/public/launcher-logo.png', 'base64').then((base64) =>
+      pasteScreenshot(base64, 'follow-up-screenshot.png')
+    )
+    cy.widgetBody().find('img[src^="blob:"]').should('be.visible')
+    cy.get('@sendPastedFollowUp.all').should('have.length', 0)
+    cy.widgetBody().find('button[aria-label="Send"]').click()
+    cy.wait('@sendPastedFollowUp').its('response.statusCode').should('eq', 200)
+    cy.widgetBody().find('[data-message-uuid] img[alt="follow-up-screenshot.png"]')
+      .closest('[data-message-uuid]').should('contain.text', caption)
+    cy.get('@sendText.all').should('have.length', 0)
+    cy.then(() => incomingMessages(uuid)).then((messages) => {
+      expect(messages).to.have.length(2)
+      const followUp = messages.find((message) => message.text_content === caption)
+      expect(followUp?.attachments.map((attachment) => attachment.name)).to.deep.eq(['follow-up-screenshot.png'])
+    })
   })
 
   it('uses the verified contact identity when their first message is a file', () => {

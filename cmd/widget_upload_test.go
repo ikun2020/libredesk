@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -115,6 +116,47 @@ func TestChatInitStillRejectsEmptyJSONMessage(t *testing.T) {
 		if got := req.RequestCtx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
 			t.Fatalf("empty JSON message accepted: status %d, payload %s", got, payload)
 		}
+	}
+}
+
+func TestWidgetMediaUploadRejectsInvalidMessageBeforeSaving(t *testing.T) {
+	app := newWidgetUploadTestApp(t)
+	for _, tc := range []struct {
+		name, wantMessage string
+		messages          []string
+	}{
+		{"blocked visitor text", app.i18n.T("globals.messages.errorSendingMessage"), []string{"Visitor PROBE reply"}},
+		{"oversized text", app.i18n.Ts("globals.messages.maxLength", "max", fmt.Sprint(maxChatMessageLength)), []string{strings.Repeat("x", maxChatMessageLength+1)}},
+		{"ambiguous text", app.i18n.T("errors.parsingRequest"), []string{"one", "two"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := widgetMultipartRequest(t, app, nil, true,
+				widgetUploadFile{name: "picture.png", contentType: "image/png", body: []byte("image-bytes")})
+			req.RequestCtx.Request.SetRequestURI("/api/v1/widget/media/upload")
+			form, err := req.RequestCtx.MultipartForm()
+			if err != nil {
+				t.Fatal(err)
+			}
+			form.Value["conversation_uuid"] = []string{"3065587b-1551-4c19-bcb4-8b946538ff5d"}
+			form.Value["message"] = tc.messages
+
+			// Invalid text is rejected before looking up the conversation or storing the file.
+			if err := handleWidgetMediaUpload(req); err != nil {
+				t.Fatal(err)
+			}
+			if got := req.RequestCtx.Response.StatusCode(); got != fasthttp.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; response = %s", got, req.RequestCtx.Response.Body())
+			}
+			var response struct {
+				Message string `json:"message"`
+			}
+			if err := json.Unmarshal(req.RequestCtx.Response.Body(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Message != tc.wantMessage {
+				t.Fatalf("message = %q, want %q", response.Message, tc.wantMessage)
+			}
+		})
 	}
 }
 

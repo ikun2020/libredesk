@@ -216,15 +216,24 @@
             </FormField>
           </div>
 
-          <div v-if="!props.handoffMode" class="space-y-2">
+          <div v-if="!props.handoffMode" class="space-y-2" @dragover="handleDragOver" @drop="handleDrop">
             <label class="text-sm font-medium">
               {{ $t('globals.terms.message') }}
-              <span class="text-destructive">*</span>
+              <span v-if="!attachment" class="text-destructive">*</span>
             </label>
             <Textarea
               v-model="messageText"
+              @paste="handlePaste"
+              :data-clipboard-image-preview="attachmentsEnabled ? '' : undefined"
               :placeholder="$t('globals.terms.typeMessage')"
+              :disabled="props.isSubmitting"
               class="w-full min-h-32 max-h-48 resize-none"
+            />
+            <AttachmentDraftPreview
+              v-if="attachment"
+              :attachment="attachment"
+              :disabled="props.isSubmitting"
+              @remove="clearAttachment"
             />
           </div>
         </form>
@@ -235,11 +244,7 @@
           type="button"
           @click="submitForm"
           class="w-full"
-          :disabled="
-            !requiredFieldsFilled ||
-            (!props.handoffMode && !messageText.trim()) ||
-            props.isSubmitting
-          "
+          :disabled="!canSubmit"
         >
           <div
             v-if="props.isSubmitting"
@@ -283,6 +288,8 @@ import { countryCodeKey, defaultCountryCode } from '@shared-ui/utils/phone.js'
 import { useWidgetStore } from '@widget/store/widget.js'
 import { useChatStore } from '@widget/store/chat.js'
 import { useUserStore } from '@widget/store/user.js'
+import { useAttachmentDraft } from '@widget/composables/useAttachmentDraft.js'
+import AttachmentDraftPreview from '@widget/components/AttachmentDraftPreview.vue'
 import { resolvePreChatForm } from '@widget/utils/preChatForm.js'
 import { useI18n } from 'vue-i18n'
 import { createPreChatFormSchema } from './preChatFormSchema.js'
@@ -308,6 +315,16 @@ const { t } = useI18n()
 const widgetStore = useWidgetStore()
 const chat = useChatStore()
 const userStore = useUserStore()
+const attachmentsEnabled = computed(() => !props.handoffMode && !!widgetStore.config?.features?.file_upload)
+const { attachment, handlePaste, handleDragOver, handleDrop, clearAttachment } = useAttachmentDraft(
+  () => attachmentsEnabled.value && !props.isSubmitting
+)
+defineExpose({ handleDragOver, handleDrop })
+watch(
+  [() => chat.preChatDraft, () => chat.currentConversation?.uuid, attachmentsEnabled],
+  clearAttachment,
+  { flush: 'sync' }
+)
 const messageText = computed({
   get: () => chat.preChatDraft.message || '',
   set: (value) => {
@@ -380,7 +397,14 @@ const requiredFieldsFilled = computed(() => {
     })
 })
 
+const canSubmit = computed(() =>
+  !props.isSubmitting && requiredFieldsFilled.value &&
+  (props.handoffMode || !!messageText.value.trim() || !!attachment.value)
+)
+
 const submitForm = handleSubmit((values) => {
+  if (!canSubmit.value) return
+
   // Filter out empty values (except for checkboxes)
   const filteredValues = {}
   Object.keys(values).forEach((key) => {
@@ -397,10 +421,12 @@ const submitForm = handleSubmit((values) => {
     }
   })
 
-  emit('submit', {
+  const submission = {
     formData: filteredValues,
     message: props.handoffMode ? '' : messageText.value.trim()
-  })
+  }
+  if (attachment.value) submission.files = [attachment.value.file]
+  emit('submit', submission)
 })
 
 // Get options for list fields

@@ -238,9 +238,10 @@ const sendChatMessage = (uuid, data) =>
 const submitHandoffForm = (uuid, formData) =>
   http.post(`/api/v1/widget/chat/conversations/${uuid}/handoff-form`, { form_data: formData })
 const closeChatConversation = (uuid) => http.post(`/api/v1/widget/chat/conversations/${uuid}/close`)
-const uploadMedia = (conversationUUID, files) => {
+const uploadMedia = (conversationUUID, files, message) => {
   const formData = new FormData()
   formData.append('conversation_uuid', conversationUUID)
+  if (message) formData.append('message', message)
   for (let i = 0; i < files.length; i++) {
     formData.append('files', files[i])
   }

@@ -54,12 +54,28 @@ const response = () => ({
   }
 })
 const file = () => new File(['receipt'], 'receipt.txt', { type: 'text/plain' })
+const image = (name = 'clipboard.png') => new File(['clipboard image'], name, { type: 'image/png' })
+const sendButton = () => host.querySelector('[aria-label="globals.messages.send"]')
+const send = async () => {
+  sendButton().click()
+  await settle()
+}
 const select = async (files) => {
   const input = host.querySelector('input[type="file"]')
   Object.defineProperty(input, 'files', { configurable: true, value: files })
   input.dispatchEvent(new Event('change', { bubbles: true }))
   await settle()
 }
+const transfer = async (type, data, { alreadyHandled = false } = {}) => {
+  const event = new Event(type, { bubbles: true, cancelable: true })
+  Object.defineProperty(event, type === 'paste' ? 'clipboardData' : 'dataTransfer', { value: data })
+  if (alreadyHandled) event.preventDefault()
+  host.querySelector('textarea').dispatchEvent(event)
+  await settle()
+  return event
+}
+const paste = (data, options) => transfer('paste', data, options)
+const previewImage = () => host.querySelector('img[src^="blob:"]')
 const mount = async () => {
   host = document.createElement('div')
   document.body.append(host)
@@ -79,6 +95,11 @@ const mount = async () => {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  class PreviewURL extends URL {
+    static createObjectURL = vi.fn(() => 'blob:attachment-preview')
+    static revokeObjectURL = vi.fn()
+  }
+  vi.stubGlobal('URL', PreviewURL)
   for (const mock of Object.values(api)) mock.mockReset()
   api.initChatConversation.mockResolvedValue(response())
   api.sendChatMessage.mockResolvedValue({ data: { data: { uuid: 'text-message' } } })
@@ -106,6 +127,7 @@ beforeEach(() => {
 afterEach(() => {
   app?.unmount()
   host?.remove()
+  vi.unstubAllGlobals()
 })
 
 it.each([false, true])('settles a pending reply only for the sending account and conversation (reset=%s)', async reset => {
@@ -372,4 +394,149 @@ describe('first-message attachments', () => {
       expect(chat.currentConversation.uuid).toBe('other-conversation')
     }
   )
+})
+
+describe('clipboard images', () => {
+  const imageItem = (attachment) => ({
+    kind: 'file',
+    type: 'image/png',
+    getAsFile: () => attachment
+  })
+
+  it('previews one image from clipboard files also listed as items and sends only after clicking', async () => {
+    await mount()
+    const attachment = image()
+    const other = image('second.png')
+    const event = await paste({
+      files: [attachment, other],
+      items: [imageItem(attachment), imageItem(other)]
+    })
+
+    expect(event.defaultPrevented).toBe(true)
+    expect(previewImage()).not.toBeNull()
+    expect(URL.createObjectURL).toHaveBeenCalledExactlyOnceWith(attachment)
+    expect(sendButton().disabled).toBe(false)
+    host.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await settle()
+    expect(api.initChatConversation).not.toHaveBeenCalled()
+    expect(api.uploadMedia).not.toHaveBeenCalled()
+    await send()
+
+    expect(api.initChatConversation).toHaveBeenCalledExactlyOnceWith({ message: '' }, [attachment])
+    expect(previewImage()).toBeNull()
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:attachment-preview')
+  })
+
+  it('accepts a WebView image exposed only through clipboard items and lets visitors remove it', async () => {
+    await mount()
+    const attachment = image()
+    const event = await paste({ files: [], items: [imageItem(attachment)] })
+
+    expect(event.defaultPrevented).toBe(true)
+    expect(previewImage()).not.toBeNull()
+    host.querySelector('[aria-label="globals.terms.remove"]').click()
+    await settle()
+
+    expect(previewImage()).toBeNull()
+    expect(sendButton().disabled).toBe(true)
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:attachment-preview')
+    expect(api.initChatConversation).not.toHaveBeenCalled()
+    expect(api.uploadMedia).not.toHaveBeenCalled()
+  })
+
+  it('uses one send if a WebView forwards a second clipboard event for the same image', async () => {
+    chat.currentConversation = { uuid: 'active-conversation' }
+    chat.drafts['active-conversation'] = 'Screenshot of the problem'
+    api.uploadMedia.mockResolvedValue({ data: { data: { uuid: 'message-with-image' } } })
+    await mount()
+    await paste({ files: [image()] })
+    await paste({ files: [], items: [imageItem(image())] })
+
+    expect(previewImage()).not.toBeNull()
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(1)
+    expect(api.uploadMedia).not.toHaveBeenCalled()
+    await send()
+
+    expect(api.uploadMedia).toHaveBeenCalledExactlyOnceWith(
+      'active-conversation',
+      [expect.objectContaining({ type: 'image/png' })],
+      'Screenshot of the problem'
+    )
+    expect(api.sendChatMessage).not.toHaveBeenCalled()
+  })
+
+  it('previews a dropped image before sending it', async () => {
+    await mount()
+    const attachment = image('dropped.png')
+    const event = await transfer('drop', { files: [attachment] })
+
+    expect(event.defaultPrevented).toBe(true)
+    expect(previewImage()).not.toBeNull()
+    expect(api.initChatConversation).not.toHaveBeenCalled()
+    await send()
+
+    expect(api.initChatConversation).toHaveBeenCalledExactlyOnceWith({ message: '' }, [attachment])
+  })
+
+  it('leaves text paste and events already handled by the host alone', async () => {
+    await mount()
+    const text = await paste({ files: [], items: [{ kind: 'string', type: 'text/plain' }] })
+    expect(text.defaultPrevented).toBe(false)
+
+    await paste({ files: [image()] }, { alreadyHandled: true })
+    expect(previewImage()).toBeNull()
+    expect(sendButton().disabled).toBe(true)
+    expect(api.initChatConversation).not.toHaveBeenCalled()
+    expect(api.uploadMedia).not.toHaveBeenCalled()
+  })
+
+  it('honors the inbox setting that disables file uploads', async () => {
+    widget.config.features.file_upload = false
+    await mount()
+
+    const event = await paste({ files: [image()] })
+
+    expect(event.defaultPrevented).toBe(false)
+    expect(previewImage()).toBeNull()
+    expect(sendButton().disabled).toBe(true)
+    expect(api.initChatConversation).not.toHaveBeenCalled()
+    expect(api.uploadMedia).not.toHaveBeenCalled()
+  })
+
+  it('retains the image and message when replying fails so Send can retry both', async () => {
+    chat.currentConversation = { uuid: 'active-conversation' }
+    chat.drafts['active-conversation'] = 'Please check this screenshot'
+    api.uploadMedia
+      .mockRejectedValueOnce(new Error('Upload rejected'))
+      .mockResolvedValueOnce({ data: { data: { uuid: 'sent-with-attachment' } } })
+    await mount()
+    const attachment = image()
+    await paste({ files: [attachment] })
+    await send()
+
+    expect(onError).toHaveBeenCalledWith('Upload rejected')
+    expect(previewImage()).not.toBeNull()
+    expect(host.querySelector('textarea').value).toBe('Please check this screenshot')
+    expect(chat.removeMessage).toHaveBeenCalledWith('active-conversation', 'pending-file')
+
+    await send()
+
+    expect(api.uploadMedia).toHaveBeenCalledTimes(2)
+    expect(api.uploadMedia).toHaveBeenLastCalledWith('active-conversation', [attachment], 'Please check this screenshot')
+    expect(previewImage()).toBeNull()
+    expect(host.querySelector('textarea').value).toBe('')
+  })
+
+  it('clears a staged image on an identity reset without sending it', async () => {
+    await mount()
+    await paste({ files: [image()] })
+    expect(previewImage()).not.toBeNull()
+
+    chat.drafts = {}
+    await settle()
+
+    expect(previewImage()).toBeNull()
+    expect(sendButton().disabled).toBe(true)
+    expect(api.initChatConversation).not.toHaveBeenCalled()
+  })
 })

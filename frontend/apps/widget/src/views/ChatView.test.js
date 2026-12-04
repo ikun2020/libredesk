@@ -12,7 +12,6 @@ import ChatView from './ChatView.vue'
 
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key) => key }) }))
 vi.mock('@widget/components/MessageInput.vue', () => ({ default: { render: () => h('textarea') } }))
-vi.mock('@widget/components/PreChatForm.vue', () => ({ default: { render: () => h('form') } }))
 vi.mock('@widget/components/ChatMessages.vue', () => ({ default: { render: () => h('section') } }))
 vi.mock('@widget/components/ChatHeader.vue', () => ({ default: {
   emits: ['goBack', 'error'],
@@ -48,6 +47,7 @@ beforeEach(() => {
 
 afterEach(() => {
   app.unmount()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -91,4 +91,58 @@ test('returning to the list and opening another conversation ignores an older fa
   expect(chat.currentConversation.uuid).toBe('second')
   expect(host.querySelector('textarea')).toBeTruthy()
   expect(host.querySelector('[role="alert"]')).toBeNull()
+})
+
+test('pastes an image into the first message form and sends it only after valid contact details and confirmation', async () => {
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = vi.fn(() => 'blob:pre-chat-image')
+    static revokeObjectURL = vi.fn()
+  })
+  const init = vi.spyOn(api, 'initChatConversation')
+    .mockRejectedValueOnce(new Error('Upload failed'))
+    .mockResolvedValueOnce(response('new-thread'))
+  const image = new File(['screenshot'], 'screenshot.png', { type: 'image/png' })
+  const pasteImage = () => {
+    const event = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(event, 'clipboardData', { value: { files: [image] } })
+    host.querySelector('textarea').dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(true)
+  }
+
+  useUserStore().clearSessionToken()
+  widget.config = {
+    features: { file_upload: true },
+    prechat_form: {
+      enabled: true,
+      fields: [{ key: 'name', type: 'text', label: 'Name', enabled: true, required: true }]
+    }
+  }
+  widget.navigateToChat()
+  await nextTick()
+  const start = Array.from(host.querySelectorAll('button')).find(button =>
+    button.textContent.includes('widget.prechatForm.startChat')
+  )
+  expect(start.disabled).toBe(true)
+  pasteImage()
+  await nextTick()
+  expect(host.querySelector('img[src="blob:pre-chat-image"]')).toBeTruthy()
+  expect(start.disabled).toBe(true)
+  expect(init).not.toHaveBeenCalled()
+
+  const name = host.querySelector('input[name="name"]')
+  name.value = 'Visitor'
+  name.dispatchEvent(new Event('input', { bubbles: true }))
+  await nextTick()
+  expect(start.disabled).toBe(false)
+  start.click()
+  await vi.waitFor(() => expect(init).toHaveBeenCalledExactlyOnceWith(
+    { message: '', form_data: { name: 'Visitor' } }, [image]
+  ))
+  await vi.waitFor(() => expect(start.disabled).toBe(false))
+  expect(host.querySelector('img[src="blob:pre-chat-image"]')).toBeTruthy()
+  expect(name.value).toBe('Visitor')
+  start.click()
+  await vi.waitFor(() => expect(chat.currentConversation.uuid).toBe('new-thread'))
+  expect(init).toHaveBeenCalledTimes(2)
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:pre-chat-image')
 })

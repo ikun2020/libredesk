@@ -1,5 +1,5 @@
 <template>
-  <div class="flex flex-col h-full">
+  <div class="flex flex-col h-full" @dragover="handleDragOver" @drop="handleDrop">
     <!-- Chat header -->
     <ChatHeader @goBack="goBack" @error="handleError" />
 
@@ -17,6 +17,7 @@
 
       <PreChatForm
         v-if="showPreChatForm"
+        ref="preChatForm"
         @submit="handlePreChatFormSubmit"
         :exclude-default-fields="!!userStore.userSessionToken"
         :is-submitting="isInitializing"
@@ -70,10 +71,14 @@ const userStore = useUserStore()
 const chatStore = useChatStore()
 const errorMessage = ref('')
 const messageInput = ref(null)
+const preChatForm = ref(null)
 const preChatFormSubmitted = ref(false)
 const isInitializing = ref(false)
 const isSubmittingHandoffForm = ref(false)
 const config = computed(() => widgetStore.config)
+
+const handleDragOver = (event) => (messageInput.value || preChatForm.value)?.handleDragOver(event)
+const handleDrop = (event) => (messageInput.value || preChatForm.value)?.handleDrop(event)
 
 // Determine if pre-chat form should be shown
 const showPreChatForm = computed(() => {
@@ -152,9 +157,10 @@ const submitHandoffForm = async ({ formData, message }) => {
 }
 
 // Handle pre-chat form submission - init chat with form data and message
-const handlePreChatFormSubmit = async ({ formData, message }) => {
-  // Auto-submit with no message (e.g., all fields excluded) - just skip to chat
-  if (!message) {
+const handlePreChatFormSubmit = async ({ formData, message, files = [] }) => {
+  if (isInitializing.value) return
+  // With all form fields excluded, the form skips directly to the composer.
+  if (!message && !files.length) {
     preChatFormSubmitted.value = true
     return
   }
@@ -163,6 +169,8 @@ const handlePreChatFormSubmit = async ({ formData, message }) => {
   errorMessage.value = ''
   const sourceDrafts = chatStore.drafts
   const sourceSessionToken = userStore.userSessionToken
+  const sourceConversation = chatStore.currentConversation
+  const sourceDelivery = proactive.pending
 
   try {
     const payload = {
@@ -174,7 +182,7 @@ const handlePreChatFormSubmit = async ({ formData, message }) => {
       payload.form_data = formData
     }
 
-    const resp = await api.initChatConversation(payload)
+    const resp = await api.initChatConversation(payload, files)
     const data = resp.data.data
     if (chatStore.drafts !== sourceDrafts || !matchesChatInitSession(userStore, sourceSessionToken, data)) return
     const {
@@ -195,12 +203,13 @@ const handlePreChatFormSubmit = async ({ formData, message }) => {
     }
 
     chatStore.addConversationToList(conversation)
-    chatStore.setCurrentConversation(conversation)
-    chatStore.replaceMessages(messages, data)
-
-    preChatFormSubmitted.value = true
-    chatStore.preChatDraft = {}
-    proactive.replied()
+    if (chatStore.currentConversation === sourceConversation && proactive.pending === sourceDelivery) {
+      chatStore.setCurrentConversation(conversation)
+      chatStore.replaceMessages(messages, data)
+      preChatFormSubmitted.value = true
+      chatStore.preChatDraft = {}
+    }
+    if (proactive.pending === sourceDelivery) proactive.replied()
   } catch (error) {
     if (chatStore.drafts === sourceDrafts) errorMessage.value = handleHTTPError(error).message
   } finally {
