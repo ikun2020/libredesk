@@ -131,12 +131,14 @@ func handleGetChatLauncherSettings(r *fastglue.Request) error {
 
 // handleGetChatSettings returns the live chat settings for the widget
 func handleGetChatSettings(r *fastglue.Request) error {
-	app := r.Context.(*App)
-
 	config, err := getWidgetConfig(r)
 	if err != nil {
 		return sendErrorEnvelope(r, envelope.NewError(envelope.GeneralError, err.Error(), nil))
 	}
+	return r.SendEnvelope(publicChatSettings(r.Context.(*App), config))
+}
+
+func publicChatSettings(app *App, config livechat.Config) chatSettingsResponse {
 	customAttributes := map[int]customAttributeWidget(nil)
 	if config.PreChatForm.Enabled {
 		config, customAttributes = filterPreChatForms(config, app)
@@ -179,7 +181,7 @@ func handleGetChatSettings(r *fastglue.Request) error {
 		}
 	}
 
-	return r.SendEnvelope(response)
+	return response
 }
 
 func widgetUserAgent(r *fastglue.Request) string {

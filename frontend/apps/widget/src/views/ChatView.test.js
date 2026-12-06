@@ -118,10 +118,13 @@ test('pastes an image into the first message form and sends it only after valid 
     }
   }
   widget.navigateToChat()
-  await nextTick()
-  const start = Array.from(host.querySelectorAll('button')).find(button =>
-    button.textContent.includes('widget.prechatForm.startChat')
-  )
+  const start = await vi.waitFor(() => {
+    const button = Array.from(host.querySelectorAll('button')).find(button =>
+      button.textContent.includes('widget.prechatForm.startChat')
+    )
+    expect(button).toBeTruthy()
+    return button
+  })
   expect(start.disabled).toBe(true)
   pasteImage()
   await nextTick()

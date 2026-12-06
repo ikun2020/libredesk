@@ -192,7 +192,7 @@
 </template>
 
 <script setup>
-import { ref, computed, nextTick, watch } from 'vue'
+import { ref, computed, nextTick, watch, defineAsyncComponent } from 'vue'
 import { useDocumentVisibility, useDebounceFn } from '@vueuse/core'
 import { useWidgetStore } from '@widget/store/widget.js'
 import { useChatStore } from '@widget/store/chat.js'
@@ -207,12 +207,17 @@ import { useProactiveStore } from '@widget/store/proactive.js'
 import NoticeBanner from './NoticeBanner.vue'
 import MessageAttachment from './MessageAttachment.vue'
 import CSATMessageBubble from './CSATMessageBubble.vue'
-import PreChatForm from './PreChatForm.vue'
+import ConversationLoading from './ConversationLoading.vue'
 import ReplyButtons from './ReplyButtons.vue'
 import CitedMessageContent from './CitedMessageContent.vue'
 import { TypingIndicator } from '@shared-ui/components/TypingIndicator'
 import { containsQuoteMarkers } from '@shared-ui/utils/quotedContent.js'
 import { useStickyScroll } from '@shared-ui/composables'
+
+const PreChatForm = defineAsyncComponent({
+  loader: () => import('./PreChatForm.vue'),
+  loadingComponent: ConversationLoading
+})
 
 const extendedCssProperties = [...allowedCssProperties, 'transform', 'transform-origin']
 

@@ -49,7 +49,7 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, defineAsyncComponent } from 'vue'
 import ConversationLoading from '@widget/components/ConversationLoading.vue'
 import { useWidgetStore } from '@widget/store/widget.js'
 import { useUserStore } from '@widget/store/user.js'
@@ -60,11 +60,16 @@ import WidgetError from '@widget/components/WidgetError.vue'
 import ChatHeader from '@widget/components/ChatHeader.vue'
 import ChatMessages from '@widget/components/ChatMessages.vue'
 import MessageInput from '@widget/components/MessageInput.vue'
-import PreChatForm from '@widget/components/PreChatForm.vue'
 import ProactiveMessage from '@widget/components/ProactiveMessage.vue'
 import { resolvePreChatForm } from '@widget/utils/preChatForm.js'
 
 import { useProactiveStore } from '@widget/store/proactive.js'
+
+const PreChatForm = defineAsyncComponent({
+  loader: () => import('@widget/components/PreChatForm.vue'),
+  loadingComponent: ConversationLoading
+})
+
 const proactive = useProactiveStore()
 const widgetStore = useWidgetStore()
 const userStore = useUserStore()
@@ -77,8 +82,8 @@ const isInitializing = ref(false)
 const isSubmittingHandoffForm = ref(false)
 const config = computed(() => widgetStore.config)
 
-const handleDragOver = (event) => (messageInput.value || preChatForm.value)?.handleDragOver(event)
-const handleDrop = (event) => (messageInput.value || preChatForm.value)?.handleDrop(event)
+const handleDragOver = (event) => (messageInput.value || preChatForm.value)?.handleDragOver?.(event)
+const handleDrop = (event) => (messageInput.value || preChatForm.value)?.handleDrop?.(event)
 
 // Determine if pre-chat form should be shown
 const showPreChatForm = computed(() => {

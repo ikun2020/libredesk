@@ -155,6 +155,9 @@ type App struct {
 	inboxAuthErrors sync.Map
 	wsHub           *ws.Hub
 
+	widgetLangCodesOnce sync.Once
+	widgetLangCodes     []string
+
 	// Global state that stores data on an available app update.
 	update *AppUpdate
 	// Flag to indicate if app restart is required for settings to take effect.

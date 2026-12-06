@@ -64,18 +64,24 @@
 </template>
 
 <script setup>
+import { defineAsyncComponent } from 'vue'
 import PoweredBy from '@shared-ui/components/PoweredBy.vue'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@shared-ui/components/ui/tabs'
 import HomeView from '@widget/views/HomeView.vue'
 import { House, MessagesSquare, CircleQuestionMark } from 'lucide-vue-next'
-import HelpView from '@widget/views/HelpView.vue'
 import { useHelpStore } from '@widget/store/help.js'
 import ChatView from '@widget/views/ChatView.vue'
 import ConversationsView from '@widget/views/ConversationsView.vue'
 import ConnectionBanner from '@widget/components/ConnectionBanner.vue'
+import ConversationLoading from '@widget/components/ConversationLoading.vue'
 import CloseWidgetButton from '@widget/components/CloseWidgetButton.vue'
 import { useHeaderTheme } from '@widget/composables/useHeaderTheme.js'
 import { useWidgetStore } from '@widget/store/widget.js'
+
+const HelpView = defineAsyncComponent({
+  loader: () => import('@widget/views/HelpView.vue'),
+  loadingComponent: ConversationLoading
+})
 
 const widgetStore = useWidgetStore()
 const help = useHelpStore()

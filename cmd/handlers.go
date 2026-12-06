@@ -432,7 +432,7 @@ func initHandlers(g *fastglue.Fastglue, hub *ws.Hub) {
 
 	// Frontend pages.
 	getAndHead("/", helpCenterHostHome(notAuthPage(serveIndexPage)))
-	g.GET("/widget", validateWidgetInbox(serveWidgetIndexPage))
+	g.GET("/widget", rateLimit(validateWidgetInbox(serveWidgetIndexPage), "widget"))
 	g.GET("/inboxes/{all:*}", authPage(serveIndexPage))
 	g.GET("/teams/{all:*}", authPage(serveIndexPage))
 	g.GET("/views/{all:*}", authPage(serveIndexPage))
@@ -509,7 +509,8 @@ func serveWidgetIndexPage(r *fastglue.Request) error {
 	r.RequestCtx.Response.Header.Add("Expires", "-1")
 
 	// CSP headers if trusted domains is set.
-	if config, err := getWidgetConfig(r); err == nil && len(config.TrustedDomains) > 0 {
+	config, configErr := getWidgetConfig(r)
+	if configErr == nil && len(config.TrustedDomains) > 0 {
 		csp := "frame-ancestors 'self' " + strings.Join(config.TrustedDomains, " ")
 		r.RequestCtx.Response.Header.Set("Content-Security-Policy", csp)
 	}
@@ -519,8 +520,12 @@ func serveWidgetIndexPage(r *fastglue.Request) error {
 	if err != nil {
 		return r.SendErrorEnvelope(http.StatusNotFound, app.i18n.T("validation.notFoundFile"), nil, envelope.NotFoundError)
 	}
+	body := file.ReadBytes()
+	if configErr == nil {
+		body = withWidgetBootstrap(r, body, config)
+	}
 	r.RequestCtx.Response.Header.Set("Content-Type", "text/html")
-	r.RequestCtx.Response.SetBodyRaw(file.ReadBytes())
+	r.RequestCtx.Response.SetBodyRaw(body)
 
 	return nil
 }

@@ -17,13 +17,13 @@ async function initWidget () {
             throw new Error('`inbox_id` is missing in query parameters')
         }
 
-        // Fetch widget settings to get language config
-        const widgetSettingsResponse = await api.getWidgetSettings(inboxID)
-        const widgetConfig = widgetSettingsResponse.data.data
+        const bootstrapText = document.getElementById('widget-bootstrap')?.textContent.trim()
+        const bootstrap = bootstrapText ? JSON.parse(bootstrapText) : null
+        const widgetConfig = bootstrap?.config ?? (await api.getWidgetSettings(inboxID)).data.data
 
         const fallbackLang = widgetConfig.fallback_language || 'en-US'
-        let availableCodes = []
-        if (widgetConfig.language === 'auto') {
+        let availableCodes = bootstrap?.language_codes
+        if (widgetConfig.language === 'auto' && !availableCodes) {
             const availableResp = await api.getAvailableLanguages()
             availableCodes = availableResp.data.data.map(l => l.code)
         }
@@ -31,8 +31,8 @@ async function initWidget () {
         const language = resolveLanguage(widgetConfig, hostLang, browserLanguages, availableCodes)
         const lang = language.locale
 
-        // Fetch language messages
-        const langMessages = await api.getLanguage(lang)
+        const embeddedMessages = bootstrap?.language === lang ? bootstrap.messages : null
+        const langMessages = embeddedMessages ?? (await api.getLanguage(lang)).data
 
         // Initialize i18n
         const i18nConfig = {
@@ -40,7 +40,7 @@ async function initWidget () {
             locale: lang,
             fallbackLocale: fallbackLang,
             messages: {
-                [lang]: langMessages.data
+                [lang]: langMessages
             }
         }
 

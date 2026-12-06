@@ -49,17 +49,23 @@ func handleGetI18nLang(r *fastglue.Request) error {
 // handleGetAvailableLanguages returns the list of available languages
 // by reading all JSON files from the /i18n/ directory in the embedded filesystem.
 func handleGetAvailableLanguages(r *fastglue.Request) error {
-	app := r.Context.(*App)
+	langs, err := availableLanguages(r.Context.(*App))
+	if err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+	return r.SendEnvelope(langs)
+}
 
+type langInfo struct {
+	Code string `json:"code"`
+	Name string `json:"name"`
+}
+
+func availableLanguages(app *App) ([]langInfo, error) {
 	files, err := app.fs.Glob("/i18n/*.json")
 	if err != nil {
 		app.lo.Error("error listing language files", "error", err)
-		return sendErrorEnvelope(r, envelope.NewError(envelope.GeneralError, "error listing language files", nil))
-	}
-
-	type langInfo struct {
-		Code string `json:"code"`
-		Name string `json:"name"`
+		return nil, envelope.NewError(envelope.GeneralError, "error listing language files", nil)
 	}
 
 	var langs []langInfo
@@ -88,7 +94,7 @@ func handleGetAvailableLanguages(r *fastglue.Request) error {
 		return langs[i].Name < langs[j].Name
 	})
 
-	return r.SendEnvelope(langs)
+	return langs, nil
 }
 
 // localeI18n returns an i18n instance for the given locale code, matching available
