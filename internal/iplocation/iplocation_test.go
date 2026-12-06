@@ -112,26 +112,31 @@ func openFixture(t *testing.T, meta fixtureMetadata, data []byte) *Database {
 	return db
 }
 
-func TestLookupIPv4AndIPv6Locations(t *testing.T) {
+func TestLookupIPv4AndIPv6LocationsAndISPs(t *testing.T) {
 	fixture := newFixture()
-	fixture.add("8.8.8.0/24", " 中国 \t广东省\t深圳市\t南山区　\tISP must be omitted")
-	fixture.add("2001:4860:4860::/48", "中国\t北京市\t北京市\t海淀区\tIPv6 ISP")
+	fixture.add("8.8.8.0/24", " 中国 \t广东省\t深圳市\t南山区　\t 中国移动　")
+	fixture.add("2001:4860:4860::/48", "中国\t北京市\t北京市\t海淀区\t中国联通")
 	meta, data := fixture.parts()
 	db := openFixture(t, meta, data)
-	for _, test := range []struct{ ip, want string }{
-		{"8.8.7.255", ""},
-		{"8.8.8.0", "中国 广东省 深圳市 南山区"},
-		{"8.8.8.8", "中国 广东省 深圳市 南山区"},
-		{"8.8.8.255", "中国 广东省 深圳市 南山区"},
-		{"8.8.9.0", ""},
-		{"2001:4860:4860::", "中国 北京市 海淀区"},
-		{"2001:4860:4860::8888", "中国 北京市 海淀区"},
-		{"2001:4860:4860:ffff:ffff:ffff:ffff:ffff", "中国 北京市 海淀区"},
-		{"2001:4860:4861::1", ""},
+	v4 := Result{Region: "中国 广东省 深圳市 南山区", ISP: "中国移动"}
+	v6 := Result{Region: "中国 北京市 海淀区", ISP: "中国联通"}
+	for _, test := range []struct {
+		ip   string
+		want Result
+	}{
+		{"8.8.7.255", Result{}},
+		{"8.8.8.0", v4},
+		{"8.8.8.8", v4},
+		{"8.8.8.255", v4},
+		{"8.8.9.0", Result{}},
+		{"2001:4860:4860::", v6},
+		{"2001:4860:4860::8888", v6},
+		{"2001:4860:4860:ffff:ffff:ffff:ffff:ffff", v6},
+		{"2001:4860:4861::1", Result{}},
 	} {
 		t.Run(test.ip, func(t *testing.T) {
 			if got := db.Lookup(test.ip); got != test.want {
-				t.Fatalf("Lookup(%q) = %q, want %q", test.ip, got, test.want)
+				t.Fatalf("Lookup(%q) = %+v, want %+v", test.ip, got, test.want)
 			}
 		})
 	}
@@ -143,31 +148,39 @@ func TestLookupUsesChineseOffsetAndFieldNames(t *testing.T) {
 	meta, data := fixture.parts()
 	meta.Fields = []string{"isp_domain", "country_name", "city_name", "region_name", "district_name"}
 	meta.Languages = map[string]int{"EN": 0, "CN": 5}
-	if got := openFixture(t, meta, data).Lookup("8.8.8.8"); got != "中国 广东省 深圳市 南山区" {
-		t.Fatalf("Chinese location = %q", got)
+	if got := openFixture(t, meta, data).Lookup("8.8.8.8"); got != (Result{Region: "中国 广东省 深圳市 南山区", ISP: "运营商"}) {
+		t.Fatalf("Chinese location and ISP = %+v", got)
 	}
 	meta.Fields = []string{"country_name"}
 	meta.Languages = map[string]int{"CN": 6}
-	if got := openFixture(t, meta, data).Lookup("8.8.8.8"); got != "中国" {
-		t.Fatalf("country-only database location = %q", got)
+	if got := openFixture(t, meta, data).Lookup("8.8.8.8"); got != (Result{Region: "中国"}) {
+		t.Fatalf("country-only database location = %+v", got)
 	}
 }
 
 func TestLookupFiltersPlaceholdersAndNonPublicIPs(t *testing.T) {
-	for _, test := range []struct{ record, want string }{
-		{"中国\t未知\t-\t\tISP", "中国"},
-		{"IANA\t保留\t\t\tISP", ""},
-		{"CZ88.NET\t\t\t\tISP", ""},
-		{"局域网\t\t\t\tISP", ""},
-		{"本机地址\t\t\t\tISP", ""},
-		{"保留地址\t\t\t\tISP", ""},
-		{"未知\t-\t\t\tISP", ""},
+	for _, test := range []struct {
+		record string
+		want   Result
+	}{
+		{"中国\t未知\t-\t\t中国电信", Result{Region: "中国", ISP: "中国电信"}},
+		{"中国\t未知\t-\t\t未知", Result{Region: "中国"}},
+		{"中国\t未知\t-\t\t-", Result{Region: "中国"}},
+		{"中国\t未知\t-\t\t", Result{Region: "中国"}},
+		{"中国\t未知\t-\t", Result{Region: "中国"}},
+		{"\t\t\t\txTom", Result{ISP: "xTom"}},
+		{"IANA\t保留\t\t\tISP", Result{}},
+		{"CZ88.NET\t\t\t\tISP", Result{}},
+		{"局域网\t\t\t\tISP", Result{}},
+		{"本机地址\t\t\t\tISP", Result{}},
+		{"保留地址\t\t\t\tISP", Result{}},
+		{"未知\t-\t\t\t", Result{}},
 	} {
 		fixture := newFixture()
 		fixture.add("8.8.8.0/24", test.record)
 		meta, data := fixture.parts()
 		if got := openFixture(t, meta, data).Lookup("8.8.8.8"); got != test.want {
-			t.Errorf("record %q displayed as %q, want %q", test.record, got, test.want)
+			t.Errorf("record %q displayed as %+v, want %+v", test.record, got, test.want)
 		}
 	}
 	fixture := newFixture()
@@ -179,21 +192,21 @@ func TestLookupFiltersPlaceholdersAndNonPublicIPs(t *testing.T) {
 		"172.16.1.1", "192.168.1.1", "224.0.0.1", "255.255.255.255", "::", "::1",
 		"fc00::1", "fe80::1", "ff02::1", "2001:4860::1%eth0", "::ffff:192.168.1.1",
 	} {
-		if got := db.Lookup(ip); got != "" {
-			t.Errorf("non-public or invalid IP %q displayed as %q", ip, got)
+		if got := db.Lookup(ip); got != (Result{}) {
+			t.Errorf("non-public or invalid IP %q displayed as %+v", ip, got)
 		}
 	}
 	meta.IPVersion = 2
-	if got := openFixture(t, meta, data).Lookup("8.8.8.8"); got != "" {
-		t.Errorf("IPv6-only database returned IPv4 location %q", got)
+	if got := openFixture(t, meta, data).Lookup("8.8.8.8"); got != (Result{}) {
+		t.Errorf("IPv6-only database returned IPv4 location %+v", got)
 	}
 	meta.IPVersion = 1
-	if got := openFixture(t, meta, data).Lookup("2001:4860::1"); got != "" {
-		t.Errorf("IPv4-only database returned IPv6 location %q", got)
+	if got := openFixture(t, meta, data).Lookup("2001:4860::1"); got != (Result{}) {
+		t.Errorf("IPv4-only database returned IPv6 location %+v", got)
 	}
 	var missing *Database
-	if got := missing.Lookup("8.8.8.8"); got != "" {
-		t.Errorf("nil database returned %q", got)
+	if got := missing.Lookup("8.8.8.8"); got != (Result{}) {
+		t.Errorf("nil database returned %+v", got)
 	}
 }
 
@@ -223,8 +236,8 @@ func TestLookupMalformedLeavesReturnEmpty(t *testing.T) {
 			}
 			binary.BigEndian.PutUint32(data[:4], pointer)
 			binary.BigEndian.PutUint32(data[4:8], pointer)
-			if got := openFixture(t, meta, data).Lookup("8.8.8.8"); got != "" {
-				t.Fatalf("malformed leaf returned %q", got)
+			if got := openFixture(t, meta, data).Lookup("8.8.8.8"); got != (Result{}) {
+				t.Fatalf("malformed leaf returned %+v", got)
 			}
 		})
 	}

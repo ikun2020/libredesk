@@ -1,4 +1,4 @@
-// Package iplocation reads Simplified Chinese locations from a local IPDB file.
+// Package iplocation reads Simplified Chinese location and ISP data from a local IPDB file.
 package iplocation
 
 import (
@@ -28,6 +28,13 @@ type Database struct {
 	nodeCount uint32
 	ipVersion int
 	fields    []int
+	ispField  int
+}
+
+// Result contains the available data for one address.
+type Result struct {
+	Region string
+	ISP    string
 }
 
 // Open loads the standard QQWry IPDB file once for in-memory lookups.
@@ -81,32 +88,36 @@ func Open(path string) (*Database, error) {
 			fields = append(fields, cn+index)
 		}
 	}
+	ispField := slices.Index(meta.Fields, "isp_domain")
+	if ispField >= 0 {
+		ispField += cn
+	}
 	data := make([]byte, meta.TotalSize)
 	if _, err := io.ReadFull(file, data); err != nil {
 		return nil, err
 	}
-	return &Database{data: data, nodeCount: meta.NodeCount, ipVersion: meta.IPVersion, fields: fields}, nil
+	return &Database{data: data, nodeCount: meta.NodeCount, ipVersion: meta.IPVersion, fields: fields, ispField: ispField}, nil
 }
 
-// Lookup returns the available geographic fields for a public IP address.
-func (db *Database) Lookup(ip string) string {
+// Lookup returns the available geographic and ISP fields for a public IP address.
+func (db *Database) Lookup(ip string) Result {
 	if db == nil {
-		return ""
+		return Result{}
 	}
 	addr, err := netip.ParseAddr(ip)
 	if err != nil || addr.Zone() != "" {
-		return ""
+		return Result{}
 	}
 	addr = addr.Unmap()
 	if !addr.IsGlobalUnicast() || addr.IsPrivate() {
-		return ""
+		return Result{}
 	}
 	version := ipv6
 	if addr.Is4() {
 		version = ipv4
 	}
 	if db.ipVersion&version == 0 {
-		return ""
+		return Result{}
 	}
 
 	// IPDB stores IPv4 ranges under the IPv4-mapped IPv6 prefix.
@@ -119,30 +130,30 @@ func (db *Database) Lookup(ip string) string {
 	}
 	// nodeCount is the empty leaf. Higher values are offsets into the data area.
 	if node <= db.nodeCount {
-		return ""
+		return Result{}
 	}
 	offset := uint64(db.nodeCount)*nodeSize + uint64(node-db.nodeCount)
 	if offset+2 > uint64(len(db.data)) {
-		return ""
+		return Result{}
 	}
 	size := uint64(binary.BigEndian.Uint16(db.data[offset:]))
 	if offset+2+size > uint64(len(db.data)) {
-		return ""
+		return Result{}
 	}
 	record := db.data[offset+2 : offset+2+size]
 	if !utf8.Valid(record) {
-		return ""
+		return Result{}
 	}
 	values := strings.Split(string(record), "\t")
 	var region []string
 	for _, field := range db.fields {
 		if field >= len(values) {
-			return ""
+			return Result{}
 		}
 		value := strings.TrimSpace(values[field])
 		switch value {
 		case "IANA", "CZ88.NET", "保留地址", "局域网", "本机地址":
-			return ""
+			return Result{}
 		case "", "-", "未知":
 			continue
 		}
@@ -150,5 +161,14 @@ func (db *Database) Lookup(ip string) string {
 			region = append(region, value)
 		}
 	}
-	return strings.Join(region, " ")
+	result := Result{Region: strings.Join(region, " ")}
+	if db.ispField >= 0 && db.ispField < len(values) {
+		isp := strings.TrimSpace(values[db.ispField])
+		switch isp {
+		case "", "-", "未知", "IANA", "CZ88.NET", "保留地址", "局域网", "本机地址":
+		default:
+			result.ISP = isp
+		}
+	}
+	return result
 }

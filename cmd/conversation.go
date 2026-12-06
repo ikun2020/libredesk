@@ -390,13 +390,16 @@ func handleGetConversation(r *fastglue.Request) error {
 	response := struct {
 		*cmodels.Conversation
 		IPLocation string `json:"ip_location"`
+		IPISP      string `json:"ip_isp"`
 	}{Conversation: conv}
 	if app.ipLocation != nil && conv.InboxChannel == inbox.ChannelLiveChat {
 		var meta struct {
 			IP string `json:"ip"`
 		}
 		if json.Unmarshal(conv.Meta, &meta) == nil {
-			response.IPLocation = app.ipLocation.Lookup(meta.IP)
+			location := app.ipLocation.Lookup(meta.IP)
+			response.IPLocation = location.Region
+			response.IPISP = location.ISP
 		}
 	}
 	return r.SendEnvelope(response)

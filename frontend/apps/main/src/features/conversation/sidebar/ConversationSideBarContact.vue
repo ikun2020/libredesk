@@ -109,6 +109,9 @@
           <span v-if="conversation.ip_location" class="text-muted-foreground">
             · {{ conversation.ip_location }}
           </span>
+          <span v-if="conversation.ip_isp" class="text-muted-foreground">
+            · {{ conversation.ip_isp }}
+          </span>
         </span>
       </div>
       <div v-if="conversation?.meta?.user_agent" class="flex gap-2 items-center">
