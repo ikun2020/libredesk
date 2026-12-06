@@ -27,7 +27,7 @@
             :data-clipboard-image-preview="fileUploadEnabled ? '' : undefined"
             :aria-label="$t('globals.terms.typeMessage')"
             :placeholder="$t('globals.terms.typeMessage')"
-            :disabled="isSending || isUploading"
+            :disabled="sendMode === 'composer' || isUploading"
             maxlength="10000"
             class="w-full max-h-32 resize-none border-0 bg-transparent focus:ring-0 focus:outline-none focus-visible:ring-0 p-0 shadow-none"
             style="min-height: 20px; height: 20px"
@@ -59,7 +59,7 @@
           <!-- Send Button -->
           <Button
             type="button"
-            @click="sendMessage"
+            @click="sendMessage()"
             :aria-label="$t('globals.messages.send')"
             :aria-busy="isSending || isUploading || undefined"
             size="sm"
@@ -109,7 +109,8 @@ const newMessage = computed({
   }
 })
 const isUploading = ref(false)
-const isSending = ref(false)
+const sendMode = ref(null)
+const isSending = computed(() => sendMode.value !== null)
 const config = computed(() => widgetStore.config)
 const fileUploadEnabled = computed(() => config.value.features?.file_upload ?? false)
 const { attachment, handlePaste, handleDragOver, handleDrop, clearAttachment } =
@@ -220,26 +221,25 @@ const sendMessageToConversation = async (conversationUUID, messageText, tempMess
   }
 }
 
-const sendMessage = async () => {
+const sendMessage = async (suggestedReply) => {
+  if (isSending.value || isUploading.value) return
+
+  const isSuggestedReply = suggestedReply !== undefined
   if (attachment.value) {
-    await sendAttachmentDraft()
+    if (!isSuggestedReply) await sendAttachmentDraft()
     return
   }
 
-  // Empty or already sending?
-  if (!newMessage.value.trim() || isSending.value || isUploading.value) return
-
-  // Stop typing when sending message
-  stopTyping()
-
-  // Convert text to HTML.
-  const messageText = newMessage.value.trim()
+  const messageText = (suggestedReply ?? newMessage.value).trim()
+  if (!messageText) return
   const sourceDrafts = chatStore.drafts
   const sourceDraftKey = draftKey.value
   const conversationUUID = chatStore.currentConversation?.uuid
 
-  // Clear input field immediately
-  newMessage.value = ''
+  if (!isSuggestedReply) {
+    stopTyping()
+    newMessage.value = ''
+  }
 
   // Add pending message before API call so we can remove it on failure.
   let tempMessageID = null
@@ -252,7 +252,7 @@ const sendMessage = async () => {
     )
   }
   try {
-    isSending.value = true
+    sendMode.value = isSuggestedReply ? 'suggested' : 'composer'
     if (!conversationUUID) {
       await initChatConversation(messageText)
     } else {
@@ -266,11 +266,11 @@ const sendMessage = async () => {
       chatStore.removeMessage(conversationUUID, tempMessageID)
     }
 
-    sourceDrafts[sourceDraftKey] = messageText
+    if (!isSuggestedReply) sourceDrafts[sourceDraftKey] = messageText
     if (draftKey.value === sourceDraftKey) emit('error', handleHTTPError(error).message)
   } finally {
-    isSending.value = false
-    focusTextarea()
+    sendMode.value = null
+    if (!isSuggestedReply) focusTextarea()
   }
 }
 
@@ -280,7 +280,9 @@ const sendQuickReply = (reply) => {
   sendMessage()
 }
 
-defineExpose({ sendQuickReply, handleDragOver, handleDrop })
+const sendSuggestedReply = (reply) => sendMessage(reply)
+
+defineExpose({ sendQuickReply, sendSuggestedReply, handleDragOver, handleDrop })
 
 // Handle typing events
 const handleTyping = () => {

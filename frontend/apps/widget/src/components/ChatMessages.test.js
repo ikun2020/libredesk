@@ -8,6 +8,54 @@ import { useChatStore } from '@widget/store/chat.js'
 import { useWidgetStore } from '@widget/store/widget.js'
 import ChatMessages from './ChatMessages.vue'
 
+it('keeps textarea focus when pressing an AI reply button and still emits the selection', () => {
+  const pinia = createPinia()
+  const chat = useChatStore(pinia)
+  useWidgetStore(pinia).updateConfig({ notice_banner: { enabled: false } })
+  chat.setCurrentConversation({ uuid: 'conversation' })
+  chat.replaceMessages([{
+    uuid: 'feedback',
+    author: { id: 1, type: 'ai_assistant' },
+    content_type: 'text',
+    content: 'Did that help?',
+    created_at: '2026-11-17T10:00:00Z',
+    meta: { suggested_replies: ['Resolved', 'Still need help'] }
+  }])
+
+  const onSuggestedReply = vi.fn()
+  const host = document.body.appendChild(document.createElement('div'))
+  const textarea = document.body.appendChild(document.createElement('textarea'))
+  const app = createApp(ChatMessages, { onSuggestedReply })
+  app.use(pinia)
+  app.use(createI18n({ legacy: false, locale: 'en', missingWarn: false }))
+  app.mount(host)
+  try {
+    const replies = Array.from(host.querySelectorAll('button'))
+    const resolved = replies.find(button => button.textContent.trim() === 'Resolved')
+    const needHelp = replies.find(button => button.textContent.trim() === 'Still need help')
+    const press = button => {
+      const event = new MouseEvent('pointerdown', { bubbles: true, cancelable: true })
+      button.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+
+    textarea.focus()
+    expect(press(resolved)).toBe(true)
+    resolved.click()
+    expect(document.activeElement).toBe(textarea)
+
+    textarea.blur()
+    expect(press(needHelp)).toBe(false)
+    needHelp.focus()
+    needHelp.click()
+    expect(onSuggestedReply.mock.calls).toEqual([['Resolved'], ['Still need help']])
+  } finally {
+    app.unmount()
+    host.remove()
+    textarea.remove()
+  }
+})
+
 it('updates a displayed HTML reply in place when it is edited', async () => {
   const pinia = createPinia()
   const chat = useChatStore(pinia)

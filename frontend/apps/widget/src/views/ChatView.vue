@@ -134,7 +134,7 @@ const handleError = (message) => {
 }
 
 const sendSuggestedReply = (reply) => {
-  messageInput.value?.sendQuickReply(reply)
+  messageInput.value?.sendSuggestedReply(reply)
 }
 
 const submitHandoffForm = async ({ formData, message }) => {

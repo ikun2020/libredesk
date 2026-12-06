@@ -131,6 +131,7 @@
               v-if="message.uuid === suggestedReplyMessageUUID"
               :replies="message.meta.suggested_replies"
               class="mt-2 max-w-[85%]"
+              @pointerdown="keepComposerFocus"
               @select="emit('suggested-reply', $event)"
             />
 
@@ -226,6 +227,16 @@ const props = defineProps({
   }
 })
 const emit = defineEmits(['suggested-reply', 'handoff-form-submit'])
+
+const keepComposerFocus = (event) => {
+  if (
+    event.button === 0 &&
+    event.target.closest('button') &&
+    event.target.ownerDocument.activeElement?.tagName === 'TEXTAREA'
+  ) {
+    event.preventDefault()
+  }
+}
 
 const widgetStore = useWidgetStore()
 const chatStore = useChatStore()

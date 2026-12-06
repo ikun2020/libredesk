@@ -228,6 +228,43 @@ describe('composer focus', () => {
   })
 })
 
+describe('suggested reply focus', () => {
+  it.each([
+    { focused: true, failed: false },
+    { focused: false, failed: false },
+    { focused: false, failed: true }
+  ])('keeps composer state while sending (focused=$focused, failed=$failed)', async ({ focused, failed }) => {
+    const pending = deferred()
+    api.sendChatMessage.mockReturnValue(pending.promise)
+    chat.currentConversation = { uuid: 'original' }
+    chat.drafts.original = 'Unsent draft'
+    await mount()
+
+    const textarea = host.querySelector('textarea')
+    if (!focused) textarea.blur()
+    const activeElement = document.activeElement
+    const focus = vi.spyOn(textarea, 'focus')
+    const sending = instance.sendSuggestedReply('Resolved')
+    await settle()
+
+    expect(api.sendChatMessage).toHaveBeenCalledExactlyOnceWith('original', { message: 'Resolved' })
+    expect(textarea.disabled).toBe(false)
+    expect(sendButton().disabled).toBe(true)
+    expect(document.activeElement).toBe(activeElement)
+    expect(textarea.value).toBe('Unsent draft')
+
+    if (failed) pending.reject(new Error('Send rejected'))
+    else pending.resolve({ data: { data: { uuid: 'feedback' } } })
+    await sending
+    await settle()
+
+    expect(document.activeElement).toBe(activeElement)
+    expect(focus).not.toHaveBeenCalled()
+    expect(textarea.value).toBe('Unsent draft')
+    expect(sendButton().disabled).toBe(false)
+  })
+})
+
 describe('first-message attachments', () => {
   it('starts a conversation with the file and retains the unsent text draft', async () => {
     chat.drafts.new = 'Keep this text until I send it'
