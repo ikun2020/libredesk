@@ -182,9 +182,13 @@ it('retains the first attachment when refresh has already opened the same verifi
 })
 
 describe('composer focus', () => {
+  const press = (target, button = 0) =>
+    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button }))
+
   it.each(['text padding', 'border', 'toolbar space', 'outer padding'])(
-    'focuses the textarea with one click on %s',
+    'focuses immediately and keeps the caret on repeated clicks on %s',
     async (area) => {
+      chat.drafts.new = 'Keep this selection'
       await mount()
       const textarea = host.querySelector('textarea')
       const padding = textarea.parentElement
@@ -199,11 +203,22 @@ describe('composer focus', () => {
       const outside = document.createElement('button')
       host.append(outside)
       outside.focus()
+      const focus = vi.spyOn(textarea, 'focus')
 
+      expect(press(target)).toBe(true)
+      target.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      expect(document.activeElement).toBe(textarea)
+      expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true })
+
+      textarea.setSelectionRange(5, 9)
+      expect(press(target)).toBe(false)
+      expect(press(target, 2)).toBe(true)
       target.dispatchEvent(new MouseEvent('click', { bubbles: true }))
       await settle()
 
-      expect(document.activeElement).toBe(textarea)
+      expect(focus).toHaveBeenCalledTimes(1)
+      expect(textarea.selectionStart).toBe(5)
+      expect(textarea.selectionEnd).toBe(9)
     }
   )
 
@@ -213,6 +228,7 @@ describe('composer focus', () => {
     const textarea = host.querySelector('textarea')
     textarea.setSelectionRange(5, 9)
     const focus = vi.spyOn(textarea, 'focus')
+    expect(press(textarea)).toBe(true)
     textarea.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await settle()
     expect(focus).not.toHaveBeenCalled()
@@ -220,6 +236,7 @@ describe('composer focus', () => {
     expect(textarea.selectionEnd).toBe(9)
 
     const attach = host.querySelector('[aria-label="globals.messages.attachFile"]')
+    expect(press(attach)).toBe(true)
     attach.focus()
     attach.click()
     await settle()

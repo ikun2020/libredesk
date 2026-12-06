@@ -9,16 +9,17 @@
       @select="sendQuickReply"
     />
     <!-- Message Input -->
-    <div class="p-2 border-t" @click.self="focusTextarea">
+    <div class="p-2 border-t" @mousedown.self="keepTextareaFocused" @click.self="focusTextarea">
       <!-- Unified Input Container -->
       <div
         class="border border-input rounded-lg bg-background transition-colors duration-150 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring"
+        @mousedown.self="keepTextareaFocused"
         @click.self="focusTextarea"
         @dragover="handleDragOver"
         @drop="handleDrop"
       >
         <!-- Textarea Container -->
-        <div class="p-2" @click.self="focusTextarea">
+        <div class="p-2" @mousedown.self="keepTextareaFocused" @click.self="focusTextarea">
           <Textarea
             v-model="newMessage"
             @keydown="handleKeydown"
@@ -44,7 +45,11 @@
         />
 
         <!-- Actions and Send Button -->
-        <div class="flex justify-between items-center px-2 pb-2" @click.self="focusTextarea">
+        <div
+          class="flex justify-between items-center px-2 pb-2"
+          @mousedown.self="keepTextareaFocused"
+          @click.self="focusTextarea"
+        >
           <!-- Message Input Actions (file upload + emoji) -->
           <MessageInputActions
             :fileUploadEnabled="fileUploadEnabled"
@@ -123,18 +128,35 @@ const quickReplies = computed(() => {
   return audience?.quick_replies ?? []
 })
 
-const getTextareaEl = () =>
-  messageInput.value?.$el?.querySelector?.('textarea') || messageInput.value?.$el
+const getTextareaEl = () => messageInput.value?.$el
 
-const focusTextarea = () => {
-  nextTick(() => getTextareaEl()?.focus())
+const hasTextareaFocus = (textarea) =>
+  textarea.ownerDocument.activeElement === textarea && textarea.ownerDocument.hasFocus()
+
+const keepTextareaFocused = (event) => {
+  const textarea = getTextareaEl()
+  // Pressing the surrounding padding would otherwise blur the textarea before click.
+  if (event.button === 0 && textarea && hasTextareaFocus(textarea)) event.preventDefault()
 }
 
-onMounted(focusTextarea)
+const focusTextarea = () => {
+  const textarea = getTextareaEl()
+  if (textarea && !textarea.disabled && !hasTextareaFocus(textarea)) {
+    textarea.focus({ preventScroll: true })
+  }
+}
+
+const focusTextareaAfterRender = () => {
+  nextTick(() => {
+    if (widgetStore.isOpen) focusTextarea()
+  })
+}
+
+onMounted(focusTextareaAfterRender)
 watch(
   () => widgetStore.isOpen,
   (open) => {
-    if (open) focusTextarea()
+    if (open) focusTextareaAfterRender()
   }
 )
 
@@ -270,7 +292,7 @@ const sendMessage = async (suggestedReply) => {
     if (draftKey.value === sourceDraftKey) emit('error', handleHTTPError(error).message)
   } finally {
     sendMode.value = null
-    if (!isSuggestedReply) focusTextarea()
+    if (!isSuggestedReply) focusTextareaAfterRender()
   }
 }
 
@@ -364,7 +386,7 @@ const sendAttachmentDraft = async () => {
     if (drafts[key] === text) delete drafts[key]
     if (attachment.value === draft) clearAttachment()
   }
-  if (draftKey.value === key) focusTextarea()
+  if (draftKey.value === key) focusTextareaAfterRender()
 }
 
 // Handle emoji selection.
