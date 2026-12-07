@@ -53,3 +53,37 @@ it('keeps a broken or missing thumbnail clickable without loading the original',
   }, { timeout: 5000 })
   expect(document.querySelector('img[src="/uploads/broken"], img[src="/thumb/broken"]')).toBeNull()
 })
+
+it('asks the embedding page to expand and restore the same window', async () => {
+  const originalParent = Object.getOwnPropertyDescriptor(window, 'parent')
+  const originalLocation = window.location.href
+  const parent = { postMessage: vi.fn() }
+  const parentOrigin = 'https://panel.example.test'
+  Object.defineProperty(window, 'parent', { configurable: true, value: parent })
+  window.history.replaceState(null, '', '/widget?parent_origin=https%3A%2F%2Fpanel.example.test')
+  try {
+    mount([{
+      uuid: 'image', name: 'Image', content_type: 'image/png', url: '/uploads/image',
+      preview_url: '/preview/image', thumbnail_url: '/thumb/image'
+    }])
+    const attachment = host.querySelector('button')
+    attachment.click()
+    await vi.waitFor(() => {
+      expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'WIDGET_IMAGE_VIEWER', open: true }, parentOrigin)
+    }, { timeout: 5000 })
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await nextTick()
+    expect(parent.postMessage).toHaveBeenLastCalledWith({ type: 'WIDGET_IMAGE_VIEWER', open: false }, parentOrigin)
+    expect(viewer()).toBeNull()
+
+    attachment.click()
+    await vi.waitFor(() => expect(viewerSrc()).toBe('/preview/image'))
+    app.unmount()
+    app = null
+    expect(parent.postMessage.mock.calls.map(([event]) => event.open)).toEqual([true, false, true, false])
+  } finally {
+    Object.defineProperty(window, 'parent', originalParent)
+    window.history.replaceState(null, '', originalLocation)
+  }
+})

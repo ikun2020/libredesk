@@ -219,3 +219,85 @@ describe('opening proactive messages', () => {
     expect(widget.postToIframe).toHaveBeenCalledExactlyOnceWith({ type: 'WIDGET_OPENED' })
   })
 })
+
+describe('page-sized image viewer', () => {
+  const sendViewerMessage = (open, { source = widget.iframe.contentWindow, origin = window.location.origin } = {}) => {
+    widget.handleMessage({ source, origin, data: { type: 'WIDGET_IMAGE_VIEWER', open } })
+  }
+
+  beforeEach(() => {
+    widget.renderPreviews.mockRestore()
+    widget.widgetSettings = { launcher: { position: 'right', spacing: { side: 20, bottom: 20 } } }
+    widget.createElements()
+    widget.widgetLoaded = true
+  })
+
+  afterEach(() => {
+    widget.destroy()
+    vi.unstubAllGlobals()
+  })
+
+  test.each([false, true])('restores the desktop chat layout (expanded: %s)', expanded => {
+    widget.showChat()
+    if (expanded) widget.expandWidget()
+    const iframe = widget.iframe
+    const layout = ['top', 'right', 'bottom', 'left', 'width', 'height', 'borderRadius', 'boxShadow', 'zIndex', 'transformOrigin', 'transition']
+    const previousLayout = layout.map(property => iframe.style[property])
+    const bodyStyle = document.body.style.cssText
+
+    sendViewerMessage(true)
+
+    expect(widget.iframe).toBe(iframe)
+    expect(iframe.style.position).toBe('fixed')
+    expect([iframe.style.top, iframe.style.right, iframe.style.bottom, iframe.style.left]).toEqual(Array(4).fill('0px'))
+    expect([iframe.style.width, iframe.style.height]).toEqual(['100vw', '100dvh'])
+    expect(iframe.style.borderRadius).toBe('0px')
+    expect(iframe.style.boxShadow).toBe('none')
+    expect(iframe.style.zIndex).toBe('2147483647')
+    expect(iframe.style.transition).toBe(previousLayout.at(-1))
+    expect(widget.widgetButtonWrapper.style.display).toBe('none')
+
+    sendViewerMessage(false)
+
+    expect(layout.map(property => iframe.style[property])).toEqual(previousLayout)
+    expect(widget.widgetButtonWrapper.style.display).toBe('')
+    expect(widget.isChatVisible).toBe(true)
+    expect(document.body.style.cssText).toBe(bodyStyle)
+  })
+
+  test('accepts only a boolean status from the open widget frame and its origin', () => {
+    sendViewerMessage(true)
+    expect(widget.isImageViewerOpen).toBe(false)
+    widget.showChat()
+
+    sendViewerMessage(true, { source: window })
+    sendViewerMessage(true, { origin: 'https://other.example' })
+    sendViewerMessage('true')
+
+    expect(widget.isImageViewerOpen).toBe(false)
+    expect(widget.iframe.style.width).toBe(widget.IFRAME_WIDTH)
+    expect(widget.widgetButtonWrapper.style.display).toBe('')
+  })
+
+  test('keeps the native mobile layout and resets the viewer when the chat closes', () => {
+    vi.stubGlobal('innerWidth', 375)
+    widget.showChat()
+    sendViewerMessage(true)
+    expect(widget.iframe.style.width).toBe('100vw')
+    expect(widget.iframe.style.zIndex).toBe('9999')
+    expect(widget.widgetButtonWrapper.style.display).toBe('none')
+
+    vi.stubGlobal('innerWidth', 1024)
+    widget.handleResize()
+    expect(widget.iframe.style.width).toBe('100vw')
+    expect(widget.iframe.style.zIndex).toBe('2147483647')
+
+    widget.hideChat()
+    expect(widget.widgetButtonWrapper.style.display).toBe('')
+    vi.advanceTimersByTime(widget.CLOSE_MS)
+    widget.showChat()
+    expect(widget.iframe.style.width).toBe(widget.IFRAME_WIDTH)
+    expect(widget.iframe.style.zIndex).toBe('9999')
+    expect(widget.isImageViewerOpen).toBe(false)
+  })
+})

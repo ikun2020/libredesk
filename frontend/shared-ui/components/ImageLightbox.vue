@@ -125,7 +125,7 @@ const props = defineProps({
   images: { type: Array, required: true },
   startIndex: { type: Number, default: 0 }
 })
-const emit = defineEmits(['update:modelValue'])
+const emit = defineEmits(['update:modelValue', 'open'])
 
 const index = ref(0)
 const viewerOpen = ref(false)
@@ -298,9 +298,10 @@ watch(() => props.modelValue, async (open, _, onCleanup) => {
 
   // The viewer initializes its scroll lock and image state when visibility changes.
   await nextTick()
-  if (props.modelValue) {
+  if (props.modelValue && viewerHost.value) {
     viewerOpen.value = true
-    viewerHost.value?.focus({ preventScroll: true })
+    viewerHost.value.focus({ preventScroll: true })
+    emit('open')
   }
 }, { immediate: true })
 

@@ -20,7 +20,7 @@ export const clearVisitorProfile = () => visitorProfileSync.clear()
 export const flushVisitorProfile = () => visitorProfileSync.flush()
 export const setVisitorProfile = (profile) => usesVisitorProfileIntegration() && visitorProfileSync.set(profile)
 
-function postToParent(data) {
+export function postToParent(data) {
   if (!window.parent || window.parent === window) return
   const target = new URLSearchParams(window.location.search).get('parent_origin')
   if (!target || target === 'null') return

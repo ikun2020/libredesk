@@ -45,21 +45,23 @@
       v-model="lightboxOpen"
       :images="images"
       :start-index="lightboxIndex"
+      @open="setPageImageViewer(true)"
     />
   </div>
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, ref } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { File, Image as ImageIcon } from 'lucide-vue-next'
 import { formatBytes, getThumbFilepath } from '@shared-ui/utils/file'
+import { postToParent } from '@widget/api/index.js'
 
 const ImageLightbox = defineAsyncComponent(() => import('@shared-ui/components/ImageLightbox.vue'))
 
 const props = defineProps({
   attachments: {
     type: Array,
-    required: true
+    default: () => []
   }
 })
 
@@ -78,9 +80,21 @@ const getThumbnailUrl = (attachment) => {
   return thumbnail
 }
 
-const images = computed(() => props.attachments
+const images = computed(() => (props.attachments ?? [])
   .filter(attachment => isImage(attachment) && attachment.url)
   .map(attachment => ({ ...attachment, thumbnail_url: getThumbnailUrl(attachment) })))
+
+let pageImageViewerOpen = false
+const setPageImageViewer = (open) => {
+  if (pageImageViewerOpen === open) return
+  pageImageViewerOpen = open
+  postToParent({ type: 'WIDGET_IMAGE_VIEWER', open })
+}
+
+watch(() => lightboxOpen.value && images.value.length > 0, (hasOpenGallery) => {
+  if (!hasOpenGallery) setPageImageViewer(false)
+})
+onBeforeUnmount(() => setPageImageViewer(false))
 
 const openImage = (attachment) => {
   const index = images.value.findIndex(image => image.uuid === attachment.uuid)
