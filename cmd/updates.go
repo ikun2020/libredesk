@@ -13,7 +13,8 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-const updateCheckURL = "https://updates.libredesk.io/updates.json"
+// Fork builds use their own image releases and have no upstream update feed.
+var updateCheckURL string
 
 const updateCheckTimeout = 10 * time.Second
 

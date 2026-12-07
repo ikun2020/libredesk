@@ -427,7 +427,7 @@ func main() {
 	}()
 
 	// Start the app update checker.
-	if ko.Bool("app.check_updates") {
+	if updateCheckURL != "" && ko.Bool("app.check_updates") {
 		go checkUpdates(versionString, time.Hour*1, app)
 	}
 
