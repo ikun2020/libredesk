@@ -60,9 +60,10 @@
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { File, Image as ImageIcon } from 'lucide-vue-next'
 import { formatBytes, getThumbFilepath } from '@shared-ui/utils/file'
+import { cacheablePreviewURL, imagePreviewCacheKey } from '@widget/utils/imagePreviewCache.js'
 
 const ImageLightbox = defineAsyncComponent(() => import('@shared-ui/components/ImageLightbox.vue'))
 
@@ -76,6 +77,7 @@ const props = defineProps({
 const failedThumbnails = ref(new Set())
 const lightboxIndex = ref(null)
 const lightboxOpen = ref(false)
+const previewCache = inject(imagePreviewCacheKey, null)
 
 const params = new URLSearchParams(window.location.search)
 const parentOrigin = getParentOrigin(params.get('parent_origin'))
@@ -128,6 +130,7 @@ const images = computed(() => (props.attachments ?? [])
   .map(attachment => ({ ...attachment, thumbnail_url: getThumbnailUrl(attachment) })))
 
 let closePageImageViewer
+const getPreviewSource = image => cacheablePreviewURL(image.preview_url, image.url)
 
 const openLocalLightbox = (index) => {
   lightboxIndex.value = index
@@ -141,8 +144,10 @@ const openPageImageViewer = (index, trigger) => {
 
   const id = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
   const gallery = images.value
+  const cacheGeneration = previewCache?.generation
   const notifyParent = type => parent.postMessage({ type, id }, parentOrigin)
-  let sentGallery = false
+  let targetViewer
+  let viewerNonce
   let shown = false
 
   const cleanup = () => {
@@ -153,24 +158,42 @@ const openPageImageViewer = (index, trigger) => {
 
   const fallback = () => {
     closePageImageViewer()
+    if (cacheGeneration !== previewCache?.generation) return
     const currentIndex = images.value.findIndex(image => image.uuid === gallery[index].uuid)
     if (currentIndex !== -1) openLocalLightbox(currentIndex)
   }
 
   const onMessage = (event) => {
+    if (cacheGeneration !== previewCache?.generation) {
+      closePageImageViewer()
+      return
+    }
+    if (previewCache && targetViewer && event.source === targetViewer && event.origin === window.location.origin &&
+        event.data?.type === 'WIDGET_IMAGE_VIEWER_PREVIEW_CACHED' && event.data.id === viewerNonce) {
+      const { url, blob } = event.data
+      if (url && gallery.some(image => getPreviewSource(image) === url) &&
+          images.value.some(image => getPreviewSource(image) === url)) previewCache.add(url, blob)
+      return
+    }
     if (event.source !== parent || event.origin !== parentOrigin || event.data?.id !== id) return
     const { type, index: frameIndex, viewerId = id } = event.data
-    if (type === 'WIDGET_IMAGE_VIEWER_TARGET' && !sentGallery && Number.isInteger(frameIndex) && frameIndex >= 0) {
+    if (type === 'WIDGET_IMAGE_VIEWER_TARGET' && !targetViewer && Number.isInteger(frameIndex) && frameIndex >= 0) {
       if (typeof viewerId !== 'string' || !/^[\w-]{1,128}$/.test(viewerId)) return
       const viewer = parent.frames[frameIndex]
       if (!viewer || viewer === window) return
-      sentGallery = true
+      targetViewer = viewer
+      viewerNonce = viewerId
       // The host page relays frame indexes only. Keep signed attachment URLs in LibreDesk frames.
       viewer.postMessage({
         type: 'RENDER_WIDGET_IMAGE_VIEWER', id: viewerId, startIndex: index,
-        images: gallery.map(({ name, url, preview_url, thumbnail_url }) => ({ name, url, preview_url, thumbnail_url }))
+        ...(previewCache && { cachePreviews: true }),
+        images: gallery.map(image => {
+          const { name, url, thumbnail_url, preview_url } = image
+          const previewBlob = previewCache?.get(getPreviewSource(image))
+          return { name, url, thumbnail_url, preview_url, ...(previewBlob && { preview_blob: previewBlob }) }
+        })
       }, window.location.origin)
-    } else if (type === 'WIDGET_IMAGE_VIEWER_SHOWN' && sentGallery) {
+    } else if (type === 'WIDGET_IMAGE_VIEWER_SHOWN' && targetViewer) {
       shown = true
       clearTimeout(timeout)
     } else if (type === 'WIDGET_IMAGE_VIEWER_CLOSED') {
@@ -189,10 +212,19 @@ const openPageImageViewer = (index, trigger) => {
   return true
 }
 
-watch(() => images.value.map(image => image.uuid), (ids, previousIds) => {
-  if (previousIds.some(id => !ids.includes(id))) closePageImageViewer?.()
+watch(images, (current, previous) => {
+  if (previous.some(image => !current.some(item => item.uuid === image.uuid))) closePageImageViewer?.()
+  if (!previewCache) return
+  const sources = new Set(current.map(getPreviewSource))
+  for (const image of previous) {
+    const source = getPreviewSource(image)
+    if (!sources.has(source)) previewCache.remove(source)
+  }
 })
-onBeforeUnmount(() => closePageImageViewer?.())
+onBeforeUnmount(() => {
+  closePageImageViewer?.()
+  if (previewCache) images.value.forEach(image => previewCache.remove(getPreviewSource(image)))
+})
 
 const openImage = (attachment, trigger) => {
   const index = images.value.findIndex(image => image.uuid === attachment.uuid)

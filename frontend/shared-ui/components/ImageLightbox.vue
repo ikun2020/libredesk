@@ -125,7 +125,7 @@ const props = defineProps({
   images: { type: Array, required: true },
   startIndex: { type: Number, default: 0 }
 })
-const emit = defineEmits(['update:modelValue', 'open'])
+const emit = defineEmits(['update:modelValue', 'open', 'change-index', 'preview-error', 'retry-preview'])
 
 const index = ref(0)
 const viewerOpen = ref(false)
@@ -143,11 +143,12 @@ const thumbnailFor = (image) => {
   if (image.thumbnail_url && image.thumbnail_url !== image.url) return image.thumbnail_url
   return image.url?.startsWith('blob:') ? image.url : ''
 }
-const previewFor = image => image?.preview_url || thumbnailFor(image)
+const previewFor = image => image?.previewPending ? '' : (image?.preview_url || thumbnailFor(image))
 const imageSrc = (image, position) => showOriginal.value && position === index.value
   ? image?.url || ''
   : previewFor(image)
 const viewerUrl = computed(() => imageSrc(currentImage.value, index.value))
+const previewPending = computed(() => !showOriginal.value && currentImage.value?.previewPending === true)
 const hasLoadedImage = computed(() => loadedImages.has(viewerUrl.value))
 const previewUrl = computed(() => {
   if (hasLoadedImage.value) return viewerUrl.value
@@ -168,7 +169,7 @@ const statusMessages = {
     error: 'conversation.imageOriginalError'
   }
 }
-const statusMessage = computed(() => viewerUrl.value
+const statusMessage = computed(() => (viewerUrl.value || previewPending.value)
   ? statusMessages[showOriginal.value ? 'original' : 'preview'][state.value]
   : 'conversation.imagePreviewUnavailable')
 const imgs = computed(() => props.images.map((image, position) => ({
@@ -197,6 +198,7 @@ function onIndexChange(_prev, next) {
   if (next === index.value) return
   showOriginal.value = false
   index.value = next
+  emit('change-index', next)
 }
 
 function step(delta) {
@@ -225,6 +227,7 @@ function onImageError(event) {
   if (!isActiveViewerImage(event.target)) return
   loadedImages.delete(viewerUrl.value)
   state.value = 'error'
+  if (!showOriginal.value) emit('preview-error', index.value)
 }
 
 async function restartViewer(focusSelector) {
@@ -242,6 +245,7 @@ async function restartViewer(focusSelector) {
 }
 
 function retry() {
+  if (!showOriginal.value) emit('retry-preview', index.value)
   return restartViewer()
 }
 
@@ -305,10 +309,10 @@ watch(() => props.modelValue, async (open, _, onCleanup) => {
   }
 }, { immediate: true })
 
-watch([viewerOpen, viewerUrl], ([open, url], _, onCleanup) => {
+watch([viewerOpen, viewerUrl, previewPending], ([open, url, pending], _, onCleanup) => {
   if (!open) return
   failedPreviewUrl.value = ''
-  state.value = url ? 'loading' : 'error'
+  state.value = url || pending ? 'loading' : 'error'
   if (!url) return
   const timer = window.setTimeout(() => {
     if (state.value === 'loading') state.value = 'timeout'

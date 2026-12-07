@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
+import { imagePreviewCacheKey } from '@widget/utils/imagePreviewCache.js'
 import MessageAttachment from './MessageAttachment.vue'
 
 let app, host, restoreParent
@@ -8,9 +9,10 @@ let app, host, restoreParent
 const viewer = () => document.body.querySelector('.image-lightbox-host')
 const viewerSrc = () => viewer()?.querySelector('.vel-modal img')?.getAttribute('src')
 
-function mount(attachments) {
+function mount(attachments, cache) {
   host = document.body.appendChild(document.createElement('div'))
   app = createApp(MessageAttachment, { attachments })
+  if (cache) app.provide(imagePreviewCacheKey, cache)
   app.config.globalProperties.$t = key => key
   app.mount(host)
 }
@@ -58,7 +60,7 @@ it('keeps a broken or missing thumbnail clickable without loading the original',
   expect(document.querySelector('img[src="/uploads/broken"], img[src="/thumb/broken"]')).toBeNull()
 })
 
-function mountEmbedded({ supportsPageViewer = true, appUA, imageOverrides = {} } = {}) {
+function mountEmbedded({ supportsPageViewer = true, appUA, imageOverrides = {}, cache } = {}) {
   const originalParent = Object.getOwnPropertyDescriptor(window, 'parent')
   const originalLocation = window.location.href
   const sibling = { postMessage: vi.fn() }
@@ -79,7 +81,7 @@ function mountEmbedded({ supportsPageViewer = true, appUA, imageOverrides = {} }
     window.history.replaceState(null, '', originalLocation)
   }
   const image = { name: 'Image', url: '/uploads/image?sig=example', preview_url: '/preview/image', thumbnail_url: '/thumb/image', ...imageOverrides }
-  mount([{ ...image, uuid: 'image', content_type: 'image/png' }])
+  mount([{ ...image, uuid: 'image', content_type: 'image/png' }], cache)
   const attachment = host.querySelector('button')
   attachment.click()
   const id = parent.postMessage.mock.calls[0]?.[0].id
@@ -128,6 +130,36 @@ it('uses the prewarmed frame nonce without sending an attachment to the host', (
     type: 'RENDER_WIDGET_IMAGE_VIEWER', id: 'warm-viewer-id', startIndex: 0, images: [image]
   }, window.location.origin)
   expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'OPEN_WIDGET_IMAGE_VIEWER', id }, parentOrigin)
+})
+
+it('accepts cached previews only from the authorized viewer for the attachment', () => {
+  const blob = new Blob(['preview'], { type: 'image/webp' })
+  const cache = { generation: 0, get: vi.fn(() => blob), add: vi.fn(), remove: vi.fn() }
+  const { parent, sibling, image, receive } = mountEmbedded({ cache })
+  receive('WIDGET_IMAGE_VIEWER_TARGET', { viewerId: 'warm-viewer-id' })
+  expect(sibling.postMessage).toHaveBeenCalledExactlyOnceWith({
+    type: 'RENDER_WIDGET_IMAGE_VIEWER', id: 'warm-viewer-id', startIndex: 0, cachePreviews: true,
+    images: [{ ...image, preview_blob: blob }]
+  }, window.location.origin)
+
+  const url = new URL(image.preview_url, window.location.href).href
+  function sendPreview(source, id, receivedUrl) {
+    const event = new MessageEvent('message', {
+      origin: window.location.origin,
+      data: { type: 'WIDGET_IMAGE_VIEWER_PREVIEW_CACHED', id, url: receivedUrl, blob }
+    })
+    Object.defineProperty(event, 'source', { value: source })
+    window.dispatchEvent(event)
+  }
+  sendPreview(parent, 'warm-viewer-id', url)
+  sendPreview(sibling, 'wrong-id', url)
+  sendPreview(sibling, 'warm-viewer-id', new URL('/unrelated', window.location.href).href)
+  expect(cache.add).not.toHaveBeenCalled()
+  sendPreview(sibling, 'warm-viewer-id', url)
+  expect(cache.add).toHaveBeenCalledExactlyOnceWith(url, blob)
+  cache.generation++
+  sendPreview(sibling, 'warm-viewer-id', url)
+  expect(cache.add).toHaveBeenCalledTimes(1)
 })
 
 it('falls back to the in-chat preview when the separate viewer cannot load', async () => {

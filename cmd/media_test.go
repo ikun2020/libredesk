@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	stdimage "image"
 	"image/png"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	mmodels "github.com/abhinavxd/libredesk/internal/media/models"
 	"github.com/valyala/fasthttp"
@@ -67,28 +69,48 @@ func TestServeMediaFilePreviewsExistingImageAndPreservesOriginal(t *testing.T) {
 	app := &App{}
 	app.consts.Store(&constants{UploadProvider: "fs"})
 	media := &mmodels.Media{UUID: uuid, ContentType: "image/png", Filename: "original.png", Size: input.Len(), Private: true}
-	serve := func(t *testing.T, query string) *fasthttp.Response {
+	serve := func(t *testing.T, query, authMethod string) *fasthttp.Response {
 		t.Helper()
 		req := &fastglue.Request{RequestCtx: &fasthttp.RequestCtx{}, Context: app}
 		req.RequestCtx.Request.SetRequestURI("/uploads/" + uuid + query)
+		req.RequestCtx.SetUserValue("auth_method", authMethod)
 		if err := serveMediaFile(req, app, uuid, media); err != nil {
 			t.Fatal(err)
 		}
 		return &req.RequestCtx.Response
 	}
-	view := serve(t, "?preview="+mmodels.ImagePreviewVersion)
+	previewQuery := "?preview=" + mmodels.ImagePreviewVersion
+	view := serve(t, previewQuery, authMethodSession)
 	cfg, format, err := stdimage.DecodeConfig(bytes.NewReader(view.Body()))
 	if err != nil || format != "webp" || cfg.Width != 1900 || cfg.Height != 1000 {
 		t.Fatalf("invalid preview: size=%dx%d format=%s err=%v", cfg.Width, cfg.Height, format, err)
 	}
-	if len(view.Body()) >= input.Len() || string(view.Header.ContentType()) != "image/webp" ||
-		!strings.HasPrefix(string(view.Header.Peek("Cache-Control")), "private,") {
-		t.Fatal("preview must be smaller, correctly typed, and privately cached")
+	if len(view.Body()) >= input.Len() || string(view.Header.ContentType()) != "image/webp" {
+		t.Fatal("preview must be smaller and correctly typed")
+	}
+	if got := string(view.Header.Peek("Cache-Control")); got != "private, max-age=7200, immutable" {
+		t.Fatalf("preview Cache-Control = %q, want private caching for two hours", got)
 	}
 	t.Logf("compressed preview uses %d bytes instead of %d", len(view.Body()), input.Len())
-	if !bytes.Equal(view.Body(), serve(t, "?preview=1").Body()) {
+	legacy := serve(t, "?preview=1", authMethodSession)
+	if !bytes.Equal(view.Body(), legacy.Body()) {
 		t.Fatal("legacy preview must continue serving the rendition")
 	}
+	if got := string(legacy.Header.Peek("Cache-Control")); got != "private, max-age=86400, immutable" {
+		t.Fatalf("legacy preview Cache-Control changed to %q", got)
+	}
+	t.Run("signed access limits freshness", func(t *testing.T) {
+		expiresIn := 300
+		expires := time.Now().Unix() + int64(expiresIn)
+		for _, method := range []string{authMethodSignedURL, authMethodSession} {
+			signed := serve(t, fmt.Sprintf("%s&sig=test&exp=%d", previewQuery, expires), method)
+			value := string(signed.Header.Peek("Cache-Control"))
+			var maxAge int
+			if _, err := fmt.Sscanf(value, "private, max-age=%d, immutable", &maxAge); err != nil || maxAge <= 0 || maxAge > expiresIn {
+				t.Fatalf("signed preview Cache-Control with %s auth = %q, want positive freshness capped at %d seconds", method, value, expiresIn)
+			}
+		}
+	})
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(input.Bytes(), got) {
 		t.Fatal("preview changed the stored original")
 	}
@@ -96,10 +118,10 @@ func TestServeMediaFilePreviewsExistingImageAndPreservesOriginal(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("fasthttp holds originals in its global open-file cache, preventing temporary cleanup on Windows")
 		}
-		if !bytes.Equal(input.Bytes(), serve(t, "").Body()) {
+		if !bytes.Equal(input.Bytes(), serve(t, "", authMethodSession).Body()) {
 			t.Fatal("plain image request changed the original bytes")
 		}
-		download := serve(t, "?preview=1&download=1")
+		download := serve(t, "?preview=1&download=1", authMethodSession)
 		if !bytes.Equal(input.Bytes(), download.Body()) || !strings.HasPrefix(string(download.Header.Peek("Content-Disposition")), "attachment") {
 			t.Fatal("explicit download must select the original attachment")
 		}

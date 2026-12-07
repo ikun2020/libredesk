@@ -192,10 +192,11 @@
 </template>
 
 <script setup>
-import { ref, computed, nextTick, watch, defineAsyncComponent } from 'vue'
+import { ref, computed, nextTick, watch, defineAsyncComponent, onBeforeUnmount, provide } from 'vue'
 import { useDocumentVisibility, useDebounceFn } from '@vueuse/core'
 import { useWidgetStore } from '@widget/store/widget.js'
 import { useChatStore } from '@widget/store/chat.js'
+import { useUserStore } from '@widget/store/user.js'
 import { useRelativeTime } from '@widget/composables/useRelativeTime.js'
 import { useI18n } from 'vue-i18n'
 import { Letter } from 'vue-letter'
@@ -214,6 +215,7 @@ import { TypingIndicator } from '@shared-ui/components/TypingIndicator'
 import { containsQuoteMarkers } from '@shared-ui/utils/quotedContent.js'
 import { useStickyScroll } from '@shared-ui/composables'
 import { postToParent } from '@widget/api/index.js'
+import { createImagePreviewCache, imagePreviewCacheKey } from '@widget/utils/imagePreviewCache.js'
 
 const PreChatForm = defineAsyncComponent({
   loader: () => import('./PreChatForm.vue'),
@@ -246,6 +248,11 @@ const keepComposerFocus = (event) => {
 
 const widgetStore = useWidgetStore()
 const chatStore = useChatStore()
+const userStore = useUserStore()
+const imagePreviewCache = createImagePreviewCache()
+provide(imagePreviewCacheKey, imagePreviewCache)
+watch([() => chatStore.currentConversation?.uuid, () => userStore.userSessionToken, () => userStore.userID], imagePreviewCache.clear, { flush: 'sync' })
+onBeforeUnmount(imagePreviewCache.clear)
 const proactive = useProactiveStore()
 const messagesContainer = ref(null)
 const contentEl = ref(null)

@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,7 +27,10 @@ import (
 )
 
 // immutable suppresses revalidation, so this is how long a revoked file stays reachable from a client cache.
-const mediaCacheTTL = 24 * time.Hour
+const (
+	mediaCacheTTL        = 24 * time.Hour
+	mediaPreviewCacheTTL = 2 * time.Hour
+)
 
 type preparedImageUpload struct {
 	thumbnail    *bytes.Reader
@@ -257,8 +261,9 @@ func serveMediaFile(r *fastglue.Request, app *App, uuid string, media *mmodels.M
 		media = &m
 	}
 
-	forceDownload := string(r.RequestCtx.QueryArgs().Peek("download")) == "1"
-	previewVersion := string(r.RequestCtx.QueryArgs().Peek("preview"))
+	query := r.RequestCtx.QueryArgs()
+	forceDownload := string(query.Peek("download")) == "1"
+	previewVersion := string(query.Peek("preview"))
 	strictPreview := previewVersion == mmodels.ImagePreviewVersion
 
 	consts := app.consts.Load().(*constants)
@@ -276,6 +281,19 @@ func serveMediaFile(r *fastglue.Request, app *App, uuid string, media *mmodels.M
 			media.Size >= 256<<10 && mmodels.CanPreviewImage(contentType, media.Size)) {
 			preview, busy := app.mediaPreviews.load(path, contentType)
 			if len(preview.Data) > 0 && (strictPreview || len(preview.Data) < media.Size) {
+				if strictPreview {
+					ttl := mediaPreviewCacheTTL
+					if len(query.Peek("sig")) > 0 {
+						// Browser freshness must end by this URL's expiry, even when a session also authorizes the request.
+						expiry, err := strconv.ParseInt(string(query.Peek("exp")), 10, 64)
+						if err != nil {
+							ttl = 0
+						} else {
+							ttl = max(0, min(ttl, time.Until(time.Unix(expiry, 0))))
+						}
+					}
+					cacheControl = fmt.Sprintf("%s, max-age=%d, immutable", cacheVisibility(media.Private), ttl/time.Second)
+				}
 				h := &r.RequestCtx.Response.Header
 				h.Set("Content-Type", preview.ContentType)
 				h.Set("Content-Disposition", mmodels.DispositionInline)
