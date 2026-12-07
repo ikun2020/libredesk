@@ -173,17 +173,15 @@ it('falls back to the in-chat preview when the separate viewer cannot load', asy
   await vi.waitFor(() => expect(viewerSrc()).toBe('/preview/image'), { timeout: 5000 })
 })
 
-it.each(['OPWIN/1.6.3', 'OPAND/1.6.3', 'OPMAC/1.6.3'])('uses the existing native image viewer for %s', (appUA) => {
-  const { parent, parentOrigin, image } = mountEmbedded({ supportsPageViewer: false, appUA })
-  expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith({
-    type: 'OPNANA_IMAGE', url: new URL(image.preview_url, window.location.href).href
-  }, parentOrigin)
-  expect(viewer()).toBeNull()
+it.each(['OPWIN/1.6.3', 'OPAND/1.6.3', 'OPMAC/1.6.3'])('shows the original action inside the web preview for %s', async (appUA) => {
+  const { parent, image } = mountEmbedded({ supportsPageViewer: false, appUA })
+  expect(host.querySelectorAll('button')).toHaveLength(1)
+  await vi.waitFor(() => expect(viewerSrc()).toBe(image.preview_url))
+  expect(document.querySelector(`img[src="${image.url}"]`)).toBeNull()
 
-  host.querySelectorAll('button')[1].click()
-  expect(parent.postMessage).toHaveBeenLastCalledWith({
-    type: 'OPNANA_IMAGE', url: new URL(image.url, window.location.href).href
-  }, parentOrigin)
+  viewer().querySelector('.image-lightbox-original').click()
+  await vi.waitFor(() => expect(viewerSrc()).toBe(image.url))
+  expect(parent.postMessage).not.toHaveBeenCalled()
 })
 
 it('provides the original inside the new native preview without rendering or loading it in chat', () => {

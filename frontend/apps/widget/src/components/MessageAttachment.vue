@@ -3,36 +3,26 @@
     <div
       v-for="attachment in attachments"
       :key="attachment.uuid"
-      class="flex cursor-pointer"
-      :class="nativeAppOrigin && !nativeAppImagePreview && isImage(attachment) ? 'flex-col items-start gap-1' : 'items-center'"
+      class="flex items-center cursor-pointer"
     >
-      <template v-if="isImage(attachment)">
-        <button
-          type="button"
-          class="rounded-md text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          :aria-label="attachment.name || $t('globals.terms.image', 1)"
-          :disabled="!attachment.url"
-          @click="openImage(attachment, $event.currentTarget, $t('conversation.viewOriginalImage'))"
-        >
-          <MessageAttachmentThumbnail
-            v-if="getThumbnailUrl(attachment)"
-            :src="getThumbnailUrl(attachment)"
-            @unavailable="failedThumbnails.add($event)"
-          />
-          <span v-else class="flex max-w-48 items-center gap-2 rounded-md border border-current/20 px-3 py-2">
-            <ImageIcon class="size-4 shrink-0" aria-hidden="true" />
-            <span class="truncate">{{ attachment.name || $t('globals.terms.image', 1) }}</span>
-          </span>
-        </button>
-        <button
-          v-if="nativeAppOrigin && !nativeAppImagePreview && nativeImageURL(attachment.preview_url) && nativeImageURL(attachment.url)"
-          type="button"
-          class="rounded-md px-1 text-xs underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          @click="openNativeImage(attachment.url)"
-        >
-          {{ $t('conversation.viewOriginalImage') }}
-        </button>
-      </template>
+      <button
+        v-if="isImage(attachment)"
+        type="button"
+        class="rounded-md text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        :aria-label="attachment.name || $t('globals.terms.image', 1)"
+        :disabled="!attachment.url"
+        @click="openImage(attachment, $event.currentTarget, $t('conversation.viewOriginalImage'))"
+      >
+        <MessageAttachmentThumbnail
+          v-if="getThumbnailUrl(attachment)"
+          :src="getThumbnailUrl(attachment)"
+          @unavailable="failedThumbnails.add($event)"
+        />
+        <span v-else class="flex max-w-48 items-center gap-2 rounded-md border border-current/20 px-3 py-2">
+          <ImageIcon class="size-4 shrink-0" aria-hidden="true" />
+          <span class="truncate">{{ attachment.name || $t('globals.terms.image', 1) }}</span>
+        </span>
+      </button>
 
       <div
         v-else
@@ -80,10 +70,9 @@ const previewCache = inject(imagePreviewCacheKey, null)
 
 const params = new URLSearchParams(window.location.search)
 const parentOrigin = getParentOrigin(params.get('parent_origin'))
-const nativeAppOrigin = parentOrigin.startsWith('https://') &&
+const nativeAppOrigin = params.get('opnana_image_preview') === '1' && parentOrigin.startsWith('https://') &&
   params.get('image_viewer') !== '1' && ['lite', 'support-sync'].includes(params.get('integration')) &&
   /^OP(?:WIN|AND|MAC)\/\d/.test(navigator.userAgent) ? parentOrigin : ''
-const nativeAppImagePreview = Boolean(nativeAppOrigin) && params.get('opnana_image_preview') === '1'
 
 function getParentOrigin(origin) {
   if (window.parent === window || !/^https?:\/\//.test(origin ?? '')) return ''
@@ -110,10 +99,8 @@ function openNativeImage(value, original, originalLabel) {
   const url = nativeImageURL(value)
   if (!url) return false
   const message = { type: 'OPNANA_IMAGE', url }
-  if (nativeAppImagePreview) {
-    const originalUrl = nativeImageURL(original)
-    if (originalUrl && originalUrl !== url) Object.assign(message, { originalUrl, originalLabel })
-  }
+  const originalUrl = nativeImageURL(original)
+  if (originalUrl && originalUrl !== url) Object.assign(message, { originalUrl, originalLabel })
   window.parent.postMessage(message, nativeAppOrigin)
   return true
 }
