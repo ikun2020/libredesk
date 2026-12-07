@@ -49,7 +49,7 @@
             this.widgetButtonWrapper = null;
             this.unreadBadge = null;
             this.isChatVisible = false;
-            this.isImageViewerOpen = false;
+            this.imageViewer = null;
             this.widgetSettings = null;
             this.unreadCount = 0;
             this.previewData = null;
@@ -99,6 +99,14 @@
             if (this.iframe && this.iframe.contentWindow) {
                 this.iframe.contentWindow.postMessage(data, new URL(this.config.baseURL).origin);
             }
+        }
+
+        widgetURL () {
+            const url = new URL(`${this.config.baseURL}/widget`);
+            url.searchParams.set('inbox_id', this.config.inboxID);
+            url.searchParams.set('parent_origin', window.location.origin);
+            if (this.language) url.searchParams.set('lang', this.language);
+            return url;
         }
 
         formatBadgeCount (count) {
@@ -331,8 +339,9 @@
             this.iframe = document.createElement('iframe');
             this.iframe.id = `libredesk-widget-${this.config.inboxID}`;
             this.toggleButton.setAttribute('aria-controls', this.iframe.id);
-            this.iframe.src = `${this.config.baseURL}/widget?inbox_id=${encodeURIComponent(this.config.inboxID)}&parent_origin=${encodeURIComponent(window.location.origin)}` +
-                (this.language ? `&lang=${encodeURIComponent(this.language)}` : '');
+            const url = this.widgetURL();
+            url.searchParams.set('image_viewer', '1');
+            this.iframe.src = url.href;
             this.iframeLanguage = this.language;
             this.iframe.title = 'libredesk';
             this.iframe.style.cssText = `
@@ -451,17 +460,14 @@
         applyIframeLayout () {
             if (!this.iframe) return;
             const iframe = this.iframe;
-            const imageTakesViewport = this.isImageViewerOpen && !this.isMobile;
-            iframe.style.zIndex = imageTakesViewport ? '2147483647' : '9999';
 
-            if (this.isMobile || imageTakesViewport) {
+            if (this.isMobile) {
                 iframe.style.transformOrigin = 'bottom center';
                 iframe.style.top = '0';
                 iframe.style.left = '0';
                 iframe.style.right = '0';
                 iframe.style.bottom = '0';
                 iframe.style.width = '100vw';
-                iframe.style.height = '100vh';
                 iframe.style.height = '100dvh';
                 iframe.style.borderRadius = '0';
                 iframe.style.boxShadow = 'none';
@@ -478,7 +484,6 @@
             iframe.style.boxShadow = this.IFRAME_BOX_SHADOW;
             iframe.style.transformOrigin = `bottom ${side}`;
             iframe.style[side] = `${spacing.side}px`;
-            iframe.style.height = this.IFRAME_HEIGHT;
 
             if (this.isExpanded) {
                 iframe.style.width = this.EXPANDED_WIDTH;
@@ -495,12 +500,17 @@
             if (!this.widgetButtonWrapper) return;
             const shouldShow = this.widgetLoaded
                 && !this.hideLauncher
-                && !(this.isChatVisible && (this.isMobile || this.isImageViewerOpen));
+                && !(this.isChatVisible && this.isMobile);
             this.widgetButtonWrapper.style.display = shouldShow ? '' : 'none';
         }
 
         handleMessage (event) {
-            if (event.source !== this.iframe?.contentWindow || event.origin !== new URL(this.config.baseURL).origin || !event.data) return;
+            if (!event.source || !event.data || event.origin !== new URL(this.config.baseURL).origin) return;
+            if (event.source === this.imageViewer?.frame.contentWindow) {
+                this.handleImageViewerMessage(event.data);
+                return;
+            }
+            if (event.source !== this.iframe?.contentWindow) return;
 
             switch (event.data.type) {
                 case 'SHOW_CAMPAIGN':
@@ -545,8 +555,11 @@
                 case 'COLLAPSE_WIDGET':
                     this.collapseWidget();
                     break;
-                case 'WIDGET_IMAGE_VIEWER':
-                    this.setImageViewerOpen(event.data.open);
+                case 'OPEN_WIDGET_IMAGE_VIEWER':
+                    this.openImageViewer(event.data.id);
+                    break;
+                case 'CLOSE_WIDGET_IMAGE_VIEWER':
+                    if (event.data.id === this.imageViewer?.id) this.closeImageViewer();
                     break;
                 case 'REQUEST_PAGE_INFO':
                     this.sendPageInfo();
@@ -597,7 +610,7 @@
         }
 
         handleVueAppReady () {
-            this.setImageViewerOpen(false);
+            this.closeImageViewer();
             this.startPageTracking();
             this.sendMobileState();
 
@@ -682,8 +695,9 @@
         hideChat () {
             if (!this.iframe) return;
 
-            this.setImageViewerOpen(false);
             const iframe = this.iframe;
+            const hadChatFocus = document.activeElement === iframe || document.activeElement === this.imageViewer?.frame;
+            this.closeImageViewer();
             iframe.style.transition = this.iframeTransition(this.CLOSE_MS);
             iframe.style.pointerEvents = 'none';
             iframe.style.opacity = '0';
@@ -701,7 +715,7 @@
             if (this.unreadCount > 0) this.showUnreadBadge(this.unreadCount);
 
             this.postToIframe({ type: 'WIDGET_CLOSED' });
-            if (document.activeElement === iframe) this.toggleButton.focus();
+            if (hadChatFocus) this.toggleButton.focus();
 
             if (this._onHideCallback) this._onHideCallback();
         }
@@ -772,19 +786,70 @@
             this.postToIframe({ type: 'WIDGET_EXPANDED', isExpanded: false });
         }
 
-        setImageViewerOpen (open) {
-            if (!this.iframe || !this.isChatVisible || typeof open !== 'boolean' || this.isImageViewerOpen === open) return;
-            this.isImageViewerOpen = open;
-            if (this.isMobile) return;
+        openImageViewer (id) {
+            if (!this.isChatVisible || typeof id !== 'string' || !id || id.length > 128 ||
+                /[^A-Za-z0-9_-]/.test(id) || this.imageViewer?.id === id) return;
+            const source = this.iframe?.contentWindow;
+            if (!source) return;
+            const sourceIndex = Array.from(window.frames).indexOf(source);
+            if (sourceIndex < 0) return;
 
-            // Resize the existing frame immediately so the overlay and chat do not slide through one another.
-            const iframe = this.iframe;
-            const transition = iframe.style.transition;
-            iframe.style.transition = 'none';
-            this.applyIframeLayout();
-            void iframe.offsetWidth;
-            iframe.style.transition = transition;
-            this.updateLauncherVisibility();
+            this.closeImageViewer();
+            const url = this.widgetURL();
+            url.searchParams.set('view', 'image');
+            url.searchParams.set('viewer_id', id);
+            url.searchParams.set('source_frame', String(sourceIndex));
+            const frame = document.createElement('iframe');
+            frame.title = 'Image preview';
+            frame.setAttribute('aria-hidden', 'true');
+            frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+            frame.src = url.href;
+            frame.style.cssText = `
+                position: fixed;
+                inset: 0;
+                width: 100vw;
+                height: 100vh;
+                height: 100dvh;
+                z-index: 2147483647;
+                border: 0;
+                background: transparent;
+                visibility: hidden;
+                pointer-events: none;
+            `;
+            this.imageViewer = { id, frame, state: 'loading', timeout: setTimeout(() => this.closeImageViewer(), 5000) };
+            document.body.appendChild(frame);
+        }
+
+        handleImageViewerMessage (data) {
+            const viewer = this.imageViewer;
+            if (data.id !== viewer.id) return;
+
+            if (data.type === 'WIDGET_IMAGE_VIEWER_READY' && viewer.state === 'loading') {
+                const index = Array.from(window.frames).indexOf(viewer.frame.contentWindow);
+                if (index < 0) return;
+                viewer.state = 'ready';
+                this.postToIframe({ type: 'WIDGET_IMAGE_VIEWER_TARGET', id: viewer.id, index });
+            } else if (data.type === 'WIDGET_IMAGE_VIEWER_SHOWN' && viewer.state === 'ready') {
+                viewer.state = 'shown';
+                clearTimeout(viewer.timeout);
+                viewer.frame.style.visibility = 'visible';
+                viewer.frame.style.pointerEvents = 'auto';
+                viewer.frame.removeAttribute('aria-hidden');
+                viewer.frame.focus();
+                this.postToIframe({ type: 'WIDGET_IMAGE_VIEWER_SHOWN', id: viewer.id });
+            } else if (data.type === 'CLOSE_WIDGET_IMAGE_VIEWER') {
+                this.closeImageViewer();
+            }
+        }
+
+        closeImageViewer () {
+            const viewer = this.imageViewer;
+            if (!viewer) return;
+
+            this.imageViewer = null;
+            clearTimeout(viewer.timeout);
+            viewer.frame.remove();
+            this.postToIframe({ type: 'WIDGET_IMAGE_VIEWER_CLOSED', id: viewer.id });
         }
 
         startPageTracking () {
@@ -1016,6 +1081,7 @@
         }
 
         destroy () {
+            this.closeImageViewer();
             this.clearPreviews();
             clearInterval(this.campaignInterval);
             this.stopPageTracking();
@@ -1033,7 +1099,6 @@
                 this.iframe = null;
             }
             this.isChatVisible = false;
-            this.isImageViewerOpen = false;
             this._onShowCallback = null;
             this._onHideCallback = null;
             this._onUnreadCountChangeCallback = null;

@@ -11,7 +11,7 @@
         class="rounded-md text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         :aria-label="attachment.name || $t('globals.terms.image', 1)"
         :disabled="!attachment.url"
-        @click="openImage(attachment)"
+        @click="openImage(attachment, $event.currentTarget)"
       >
         <img
           v-if="getThumbnailUrl(attachment)"
@@ -45,7 +45,6 @@
       v-model="lightboxOpen"
       :images="images"
       :start-index="lightboxIndex"
-      @open="setPageImageViewer(true)"
     />
   </div>
 </template>
@@ -54,7 +53,6 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { File, Image as ImageIcon } from 'lucide-vue-next'
 import { formatBytes, getThumbFilepath } from '@shared-ui/utils/file'
-import { postToParent } from '@widget/api/index.js'
 
 const ImageLightbox = defineAsyncComponent(() => import('@shared-ui/components/ImageLightbox.vue'))
 
@@ -84,23 +82,84 @@ const images = computed(() => (props.attachments ?? [])
   .filter(attachment => isImage(attachment) && attachment.url)
   .map(attachment => ({ ...attachment, thumbnail_url: getThumbnailUrl(attachment) })))
 
-let pageImageViewerOpen = false
-const setPageImageViewer = (open) => {
-  if (pageImageViewerOpen === open) return
-  pageImageViewerOpen = open
-  postToParent({ type: 'WIDGET_IMAGE_VIEWER', open })
-}
+let closePageImageViewer
 
-watch(() => lightboxOpen.value && images.value.length > 0, (hasOpenGallery) => {
-  if (!hasOpenGallery) setPageImageViewer(false)
-})
-onBeforeUnmount(() => setPageImageViewer(false))
-
-const openImage = (attachment) => {
-  const index = images.value.findIndex(image => image.uuid === attachment.uuid)
-  if (index === -1) return
+const openLocalLightbox = (index) => {
   lightboxIndex.value = index
   lightboxOpen.value = true
+}
+
+const openPageImageViewer = (index, trigger) => {
+  const parent = window.parent
+  const params = new URLSearchParams(window.location.search)
+  if (parent === window || params.get('image_viewer') !== '1') return false
+  const parentOrigin = params.get('parent_origin')
+  if (!/^https?:\/\//.test(parentOrigin ?? '')) return false
+  try {
+    if (new URL(parentOrigin).origin !== parentOrigin) return false
+  } catch {
+    return false
+  }
+  if (closePageImageViewer) return true
+
+  const id = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
+  const gallery = images.value
+  const notifyParent = type => parent.postMessage({ type, id }, parentOrigin)
+  let sentGallery = false
+  let shown = false
+
+  const cleanup = () => {
+    clearTimeout(timeout)
+    window.removeEventListener('message', onMessage)
+    closePageImageViewer = undefined
+  }
+
+  const fallback = () => {
+    closePageImageViewer()
+    const currentIndex = images.value.findIndex(image => image.uuid === gallery[index].uuid)
+    if (currentIndex !== -1) openLocalLightbox(currentIndex)
+  }
+
+  const onMessage = (event) => {
+    if (event.source !== parent || event.origin !== parentOrigin || event.data?.id !== id) return
+    const { type, index: frameIndex } = event.data
+    if (type === 'WIDGET_IMAGE_VIEWER_TARGET' && !sentGallery && Number.isInteger(frameIndex) && frameIndex >= 0) {
+      const viewer = parent.frames[frameIndex]
+      if (!viewer || viewer === window) return
+      sentGallery = true
+      // The host page relays frame indexes only. Keep signed attachment URLs in LibreDesk frames.
+      viewer.postMessage({
+        type: 'RENDER_WIDGET_IMAGE_VIEWER', id, startIndex: index,
+        images: gallery.map(({ name, url, preview_url, thumbnail_url }) => ({ name, url, preview_url, thumbnail_url }))
+      }, window.location.origin)
+    } else if (type === 'WIDGET_IMAGE_VIEWER_SHOWN' && sentGallery) {
+      shown = true
+      clearTimeout(timeout)
+    } else if (type === 'WIDGET_IMAGE_VIEWER_CLOSED') {
+      cleanup()
+      if (shown) trigger.focus({ preventScroll: true })
+    }
+  }
+
+  const timeout = setTimeout(fallback, 3000)
+  closePageImageViewer = () => {
+    cleanup()
+    notifyParent('CLOSE_WIDGET_IMAGE_VIEWER')
+  }
+  window.addEventListener('message', onMessage)
+  notifyParent('OPEN_WIDGET_IMAGE_VIEWER')
+  return true
+}
+
+watch(() => images.value.map(image => image.uuid), (ids, previousIds) => {
+  if (previousIds.some(id => !ids.includes(id))) closePageImageViewer?.()
+})
+onBeforeUnmount(() => closePageImageViewer?.())
+
+const openImage = (attachment, trigger) => {
+  const index = images.value.findIndex(image => image.uuid === attachment.uuid)
+  if (index === -1) return
+  if (!openPageImageViewer(index, trigger)) openLocalLightbox(index)
 }
 
 const downloadFile = (attachment) => {

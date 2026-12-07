@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
 import MessageAttachment from './MessageAttachment.vue'
 
-let app, host
+let app, host, restoreParent
 
 const viewer = () => document.body.querySelector('.image-lightbox-host')
 const viewerSrc = () => viewer()?.querySelector('.vel-modal img')?.getAttribute('src')
@@ -18,6 +18,9 @@ function mount(attachments) {
 afterEach(() => {
   app?.unmount()
   host?.remove()
+  restoreParent?.()
+  app = host = restoreParent = undefined
+  vi.useRealTimers()
 })
 
 it('opens the selected compressed preview inside the widget', async () => {
@@ -54,36 +57,67 @@ it('keeps a broken or missing thumbnail clickable without loading the original',
   expect(document.querySelector('img[src="/uploads/broken"], img[src="/thumb/broken"]')).toBeNull()
 })
 
-it('asks the embedding page to expand and restore the same window', async () => {
+function mountEmbedded(supportsPageViewer = true) {
   const originalParent = Object.getOwnPropertyDescriptor(window, 'parent')
   const originalLocation = window.location.href
-  const parent = { postMessage: vi.fn() }
+  const sibling = { postMessage: vi.fn() }
+  const parent = { frames: [window, sibling], postMessage: vi.fn() }
   const parentOrigin = 'https://panel.example.test'
   Object.defineProperty(window, 'parent', { configurable: true, value: parent })
-  window.history.replaceState(null, '', '/widget?parent_origin=https%3A%2F%2Fpanel.example.test')
-  try {
-    mount([{
-      uuid: 'image', name: 'Image', content_type: 'image/png', url: '/uploads/image',
-      preview_url: '/preview/image', thumbnail_url: '/thumb/image'
-    }])
-    const attachment = host.querySelector('button')
-    attachment.click()
-    await vi.waitFor(() => {
-      expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'WIDGET_IMAGE_VIEWER', open: true }, parentOrigin)
-    }, { timeout: 5000 })
-
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
-    await nextTick()
-    expect(parent.postMessage).toHaveBeenLastCalledWith({ type: 'WIDGET_IMAGE_VIEWER', open: false }, parentOrigin)
-    expect(viewer()).toBeNull()
-
-    attachment.click()
-    await vi.waitFor(() => expect(viewerSrc()).toBe('/preview/image'))
-    app.unmount()
-    app = null
-    expect(parent.postMessage.mock.calls.map(([event]) => event.open)).toEqual([true, false, true, false])
-  } finally {
+  const params = new URLSearchParams({ parent_origin: parentOrigin })
+  if (supportsPageViewer) params.set('image_viewer', '1')
+  window.history.replaceState(null, '', `/widget?${params}`)
+  restoreParent = () => {
     Object.defineProperty(window, 'parent', originalParent)
     window.history.replaceState(null, '', originalLocation)
   }
+  const image = { name: 'Image', url: '/uploads/image?sig=example', preview_url: '/preview/image', thumbnail_url: '/thumb/image' }
+  mount([{ ...image, uuid: 'image', content_type: 'image/png' }])
+  const attachment = host.querySelector('button')
+  attachment.click()
+  const id = parent.postMessage.mock.calls[0]?.[0].id
+
+  const receive = (type, { source = parent, origin = parentOrigin, requestId = id } = {}) => {
+    const event = new MessageEvent('message', { origin, data: { type, id: requestId, index: 1 } })
+    Object.defineProperty(event, 'source', { value: source })
+    window.dispatchEvent(event)
+  }
+
+  return { parent, parentOrigin, sibling, image, id, attachment, receive }
+}
+
+it('sends signed attachment URLs directly to the separate viewer and restores focus on close', () => {
+  const { parent, parentOrigin, sibling, image, id, attachment, receive } = mountEmbedded()
+  expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'OPEN_WIDGET_IMAGE_VIEWER', id }, parentOrigin)
+
+  receive('WIDGET_IMAGE_VIEWER_TARGET', { source: sibling })
+  receive('WIDGET_IMAGE_VIEWER_TARGET', { origin: 'https://different.example.test' })
+  receive('WIDGET_IMAGE_VIEWER_TARGET', { requestId: 'other' })
+  expect(sibling.postMessage).not.toHaveBeenCalled()
+
+  receive('WIDGET_IMAGE_VIEWER_TARGET')
+  expect(sibling.postMessage).toHaveBeenCalledExactlyOnceWith({
+    type: 'RENDER_WIDGET_IMAGE_VIEWER', id, startIndex: 0, images: [image]
+  }, window.location.origin)
+  receive('WIDGET_IMAGE_VIEWER_SHOWN')
+  receive('WIDGET_IMAGE_VIEWER_CLOSED')
+  expect(document.activeElement).toBe(attachment)
+  expect(viewer()).toBeNull()
+  expect(parent.postMessage).toHaveBeenCalledTimes(1)
+})
+
+it('opens the in-chat preview immediately with older embedding scripts', async () => {
+  const { parent } = mountEmbedded(false)
+  expect(parent.postMessage).not.toHaveBeenCalled()
+  await vi.waitFor(() => expect(viewerSrc()).toBe('/preview/image'), { timeout: 5000 })
+})
+
+it('falls back to the in-chat preview when the separate viewer cannot load', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const { parent, parentOrigin, id } = mountEmbedded()
+  vi.advanceTimersByTime(3000)
+  vi.useRealTimers()
+
+  expect(parent.postMessage).toHaveBeenLastCalledWith({ type: 'CLOSE_WIDGET_IMAGE_VIEWER', id }, parentOrigin)
+  await vi.waitFor(() => expect(viewerSrc()).toBe('/preview/image'), { timeout: 5000 })
 })

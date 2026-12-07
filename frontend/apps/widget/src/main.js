@@ -12,6 +12,7 @@ async function initWidget () {
         const urlParams = new URLSearchParams(window.location.search)
         const inboxID = urlParams.get('inbox_id')
         const hostLang = urlParams.get('lang')
+        const isImageViewer = urlParams.get('view') === 'image'
 
         if (!inboxID) {
             throw new Error('`inbox_id` is missing in query parameters')
@@ -45,10 +46,14 @@ async function initWidget () {
         }
 
         const i18n = createI18n(i18nConfig)
-        const app = createApp(App)
-        const pinia = createPinia()
+        if (isImageViewer) {
+            const { default: WidgetImageViewer } = await import('./components/WidgetImageViewer.vue')
+            createApp(WidgetImageViewer).use(i18n).mount('#app')
+            return
+        }
 
-        app.use(pinia)
+        const app = createApp(App)
+        app.use(createPinia())
         app.use(i18n)
         // Store widget config globally for access in App.vue
         app.config.globalProperties.$widgetConfig = widgetConfig

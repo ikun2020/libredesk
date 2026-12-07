@@ -221,8 +221,8 @@ describe('opening proactive messages', () => {
 })
 
 describe('page-sized image viewer', () => {
-  const sendViewerMessage = (open, { source = widget.iframe.contentWindow, origin = window.location.origin } = {}) => {
-    widget.handleMessage({ source, origin, data: { type: 'WIDGET_IMAGE_VIEWER', open } })
+  const send = (type, { source = widget.iframe.contentWindow, origin = window.location.origin, id = 'image-id' } = {}) => {
+    widget.handleMessage({ source, origin, data: { type, id } })
   }
 
   beforeEach(() => {
@@ -237,67 +237,134 @@ describe('page-sized image viewer', () => {
     vi.unstubAllGlobals()
   })
 
-  test.each([false, true])('restores the desktop chat layout (expanded: %s)', expanded => {
+  test.each([false, true])('opens a separate overlay while keeping the desktop chat layout (expanded: %s)', expanded => {
     widget.showChat()
     if (expanded) widget.expandWidget()
-    const iframe = widget.iframe
-    const layout = ['top', 'right', 'bottom', 'left', 'width', 'height', 'borderRadius', 'boxShadow', 'zIndex', 'transformOrigin', 'transition']
-    const previousLayout = layout.map(property => iframe.style[property])
+    widget.setLanguage('zh-CN')
+    const chat = widget.iframe
+    const chatStyles = chat.style.cssText
+    const launcherStyles = widget.widgetButtonWrapper.style.cssText
     const bodyStyle = document.body.style.cssText
 
-    sendViewerMessage(true)
+    send('OPEN_WIDGET_IMAGE_VIEWER')
+    const overlay = widget.imageViewer.frame
+    const source = overlay.contentWindow
+    expect(overlay).not.toBe(chat)
+    expect(overlay.parentNode).toBe(chat.parentNode)
+    expect(overlay.style.position).toBe('fixed')
+    expect(overlay.style.inset).toBe('0px')
+    expect(overlay.style.zIndex).toBe('2147483647')
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(overlay.style.pointerEvents).toBe('none')
+    expect(overlay.getAttribute('aria-hidden')).toBe('true')
+    const url = new URL(overlay.src)
+    expect(url.pathname).toBe('/widget')
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      inbox_id: 'test',
+      parent_origin: window.location.origin,
+      lang: 'zh-CN',
+      view: 'image',
+      viewer_id: 'image-id',
+      source_frame: String(Array.from(window.frames).indexOf(chat.contentWindow))
+    })
 
-    expect(widget.iframe).toBe(iframe)
-    expect(iframe.style.position).toBe('fixed')
-    expect([iframe.style.top, iframe.style.right, iframe.style.bottom, iframe.style.left]).toEqual(Array(4).fill('0px'))
-    expect([iframe.style.width, iframe.style.height]).toEqual(['100vw', '100dvh'])
-    expect(iframe.style.borderRadius).toBe('0px')
-    expect(iframe.style.boxShadow).toBe('none')
-    expect(iframe.style.zIndex).toBe('2147483647')
-    expect(iframe.style.transition).toBe(previousLayout.at(-1))
-    expect(widget.widgetButtonWrapper.style.display).toBe('none')
+    send('WIDGET_IMAGE_VIEWER_READY', { source })
+    expect(widget.postToIframe).toHaveBeenCalledWith({
+      type: 'WIDGET_IMAGE_VIEWER_TARGET', id: 'image-id', index: Array.from(window.frames).indexOf(source)
+    })
+    expect(overlay.style.visibility).toBe('hidden')
 
-    sendViewerMessage(false)
+    send('WIDGET_IMAGE_VIEWER_SHOWN', { source })
+    expect(widget.postToIframe).toHaveBeenCalledWith({ type: 'WIDGET_IMAGE_VIEWER_SHOWN', id: 'image-id' })
+    expect(overlay.style.visibility).toBe('visible')
+    expect(overlay.style.pointerEvents).toBe('auto')
+    expect(overlay.hasAttribute('aria-hidden')).toBe(false)
+    expect(chat.style.cssText).toBe(chatStyles)
+    expect(widget.widgetButtonWrapper.style.cssText).toBe(launcherStyles)
+    vi.advanceTimersByTime(5000)
+    expect(overlay.isConnected).toBe(true)
 
-    expect(layout.map(property => iframe.style[property])).toEqual(previousLayout)
-    expect(widget.widgetButtonWrapper.style.display).toBe('')
+    send('CLOSE_WIDGET_IMAGE_VIEWER', { source })
+    expect(widget.imageViewer).toBeNull()
+    expect(overlay.isConnected).toBe(false)
+    expect(widget.postToIframe).toHaveBeenCalledWith({ type: 'WIDGET_IMAGE_VIEWER_CLOSED', id: 'image-id' })
+    expect(widget.iframe).toBe(chat)
+    expect(chat.style.cssText).toBe(chatStyles)
+    expect(widget.widgetButtonWrapper.style.cssText).toBe(launcherStyles)
     expect(widget.isChatVisible).toBe(true)
     expect(document.body.style.cssText).toBe(bodyStyle)
   })
 
-  test('accepts only a boolean status from the open widget frame and its origin', () => {
-    sendViewerMessage(true)
-    expect(widget.isImageViewerOpen).toBe(false)
+  test('checks the window, origin, request id, and handshake order', () => {
+    send('OPEN_WIDGET_IMAGE_VIEWER')
+    expect(widget.imageViewer).toBeNull()
     widget.showChat()
+    send('OPEN_WIDGET_IMAGE_VIEWER', { source: window })
+    send('OPEN_WIDGET_IMAGE_VIEWER', { source: null })
+    send('OPEN_WIDGET_IMAGE_VIEWER', { origin: 'https://other.example' })
+    send('OPEN_WIDGET_IMAGE_VIEWER', { id: '/invalid' })
+    expect(widget.imageViewer).toBeNull()
 
-    sendViewerMessage(true, { source: window })
-    sendViewerMessage(true, { origin: 'https://other.example' })
-    sendViewerMessage('true')
+    send('OPEN_WIDGET_IMAGE_VIEWER')
+    const overlay = widget.imageViewer.frame
+    const source = overlay.contentWindow
+    widget.postToIframe.mockClear()
 
-    expect(widget.isImageViewerOpen).toBe(false)
-    expect(widget.iframe.style.width).toBe(widget.IFRAME_WIDTH)
-    expect(widget.widgetButtonWrapper.style.display).toBe('')
+    send('WIDGET_IMAGE_VIEWER_SHOWN', { source })
+    send('WIDGET_IMAGE_VIEWER_READY')
+    send('WIDGET_IMAGE_VIEWER_READY', { source, origin: 'https://other.example' })
+    send('WIDGET_IMAGE_VIEWER_READY', { source, id: 'other-id' })
+    send('CLOSE_WIDGET_IMAGE_VIEWER', { source: window })
+    send('CLOSE_WIDGET_IMAGE_VIEWER', { id: 'other-id' })
+    expect(widget.postToIframe).not.toHaveBeenCalled()
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(overlay.isConnected).toBe(true)
+
+    send('OPEN_WIDGET_IMAGE_VIEWER', { id: 'next-image' })
+    expect(overlay.isConnected).toBe(false)
+    expect(widget.postToIframe).toHaveBeenCalledExactlyOnceWith({ type: 'WIDGET_IMAGE_VIEWER_CLOSED', id: 'image-id' })
+    send('WIDGET_IMAGE_VIEWER_SHOWN', { source, id: 'next-image' })
+    expect(widget.imageViewer.frame.style.visibility).toBe('hidden')
+
+    send('CLOSE_WIDGET_IMAGE_VIEWER', { id: 'next-image' })
+    expect(widget.imageViewer).toBeNull()
   })
 
-  test('keeps the native mobile layout and resets the viewer when the chat closes', () => {
+  test('keeps the native mobile layout and clears the overlay when the chat closes', () => {
     vi.stubGlobal('innerWidth', 375)
     widget.showChat()
-    sendViewerMessage(true)
-    expect(widget.iframe.style.width).toBe('100vw')
-    expect(widget.iframe.style.zIndex).toBe('9999')
-    expect(widget.widgetButtonWrapper.style.display).toBe('none')
+    const chatStyles = widget.iframe.style.cssText
 
-    vi.stubGlobal('innerWidth', 1024)
-    widget.handleResize()
-    expect(widget.iframe.style.width).toBe('100vw')
-    expect(widget.iframe.style.zIndex).toBe('2147483647')
+    send('OPEN_WIDGET_IMAGE_VIEWER')
+    const overlay = widget.imageViewer.frame
+    expect(widget.iframe.style.cssText).toBe(chatStyles)
 
     widget.hideChat()
+    expect(widget.imageViewer).toBeNull()
+    expect(overlay.isConnected).toBe(false)
     expect(widget.widgetButtonWrapper.style.display).toBe('')
+
+    vi.stubGlobal('innerWidth', 1024)
     vi.advanceTimersByTime(widget.CLOSE_MS)
     widget.showChat()
     expect(widget.iframe.style.width).toBe(widget.IFRAME_WIDTH)
     expect(widget.iframe.style.zIndex).toBe('9999')
-    expect(widget.isImageViewerOpen).toBe(false)
+    expect(widget.imageViewer).toBeNull()
+  })
+
+  test.each([
+    ['the viewer is still loading at the timeout', () => vi.advanceTimersByTime(5000)],
+    ['the chat frame reloads', () => send('VUE_APP_READY')],
+    ['the widget is destroyed', () => widget.destroy()]
+  ])('clears a pending overlay when %s', (_, close) => {
+    widget.showChat()
+    send('OPEN_WIDGET_IMAGE_VIEWER')
+    const overlay = widget.imageViewer.frame
+
+    close()
+
+    expect(widget.imageViewer).toBeNull()
+    expect(overlay.isConnected).toBe(false)
+    expect(widget.postToIframe).toHaveBeenCalledWith({ type: 'WIDGET_IMAGE_VIEWER_CLOSED', id: 'image-id' })
   })
 })
