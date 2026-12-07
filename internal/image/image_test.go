@@ -108,7 +108,7 @@ func TestCreateThumbInvalid(t *testing.T) {
 
 func TestCreatePreviewFitsOpaqueAndTransparentImages(t *testing.T) {
 	for _, transparent := range []bool{false, true} {
-		t.Run(map[bool]string{false: "opaque jpeg", true: "transparent png"}[transparent], func(t *testing.T) {
+		t.Run(map[bool]string{false: "opaque screenshot", true: "transparent PNG"}[transparent], func(t *testing.T) {
 			img := image.NewNRGBA(image.Rect(0, 0, 2000, 1000))
 			for i := 0; i < len(img.Pix); i += 4 {
 				img.Pix[i] = 180
@@ -124,21 +124,36 @@ func TestCreatePreviewFitsOpaqueAndTransparentImages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cfg, format, err := image.DecodeConfig(bytes.NewReader(preview.Data))
+			decoded, format, err := image.Decode(bytes.NewReader(preview.Data))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.Width != 1600 || cfg.Height != 800 {
-				t.Fatalf("preview dimensions = %dx%d, want 1600x800", cfg.Width, cfg.Height)
+			if decoded.Bounds() != img.Bounds() {
+				t.Fatalf("preview dimensions = %v, want %v", decoded.Bounds(), img.Bounds())
 			}
-			want := "jpeg"
-			if transparent {
-				want = "png"
+			if format != "webp" || preview.ContentType != "image/webp" {
+				t.Fatalf("preview format = %s (%s), want WebP", format, preview.ContentType)
 			}
-			if format != want || preview.ContentType != "image/"+want {
-				t.Fatalf("preview format = %s (%s), want %s", format, preview.ContentType, want)
+			if _, _, _, got := decoded.At(1, 0).RGBA(); transparent && got != 0 {
+				t.Fatal("lossless preview dropped transparency")
+			}
+			if got := color.NRGBAModel.Convert(decoded.At(0, 0)); got != img.NRGBAAt(0, 0) {
+				t.Fatalf("lossless preview changed pixel color to %v", got)
 			}
 		})
+	}
+}
+
+func TestCreatePreviewPreservesTallScreenshotWidth(t *testing.T) {
+	const width, height = 800, 4500
+	input := encodePNG(t, width, height)
+	preview, err := CreatePreview(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(preview.Data))
+	if err != nil || cfg.Width < 700 || cfg.Height != previewMaxDim || len(preview.Data) > previewMaxBytes {
+		t.Fatalf("invalid tall preview: %dx%d, %d bytes, err=%v", cfg.Width, cfg.Height, len(preview.Data), err)
 	}
 }
 

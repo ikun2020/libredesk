@@ -4,16 +4,27 @@
       v-for="attachment in attachments"
       :key="attachment.uuid"
       class="flex items-center cursor-pointer"
-    > 
-      <div v-if="isImage(attachment)" class="relative">
+    >
+      <button
+        v-if="isImage(attachment)"
+        type="button"
+        class="rounded-md text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        :aria-label="attachment.name || $t('globals.terms.image', 1)"
+        :disabled="!attachment.url"
+        @click="openImage(attachment)"
+      >
         <img
+          v-if="getThumbnailUrl(attachment)"
           :src="getThumbnailUrl(attachment)"
-          :alt="attachment.name"
-          class="max-w-48 max-h-32 rounded-md object-cover"
-          @error="failedThumbnails.add(attachment.uuid)"
-          @click="openImage(attachment.url)"
+          alt=""
+          class="max-h-32 max-w-48 rounded-md object-cover"
+          @error="failedThumbnails.add($event.target.getAttribute('src'))"
         />
-      </div>
+        <span v-else class="flex max-w-48 items-center gap-2 rounded-md border border-current/20 px-3 py-2">
+          <ImageIcon class="size-4 shrink-0" aria-hidden="true" />
+          <span class="truncate">{{ attachment.name || $t('globals.terms.image', 1) }}</span>
+        </span>
+      </button>
 
       <div
         v-else
@@ -29,14 +40,23 @@
         </div>
       </div>
     </div>
+    <ImageLightbox
+      v-if="lightboxIndex !== null && images.length"
+      v-model="lightboxOpen"
+      :images="images"
+      :start-index="lightboxIndex"
+    />
   </div>
 </template>
 
 <script setup>
-import { ref } from 'vue'
-import { File } from 'lucide-vue-next';
-import { formatBytes, getThumbFilepath } from '@shared-ui/utils/file';
-defineProps({
+import { computed, defineAsyncComponent, ref } from 'vue'
+import { File, Image as ImageIcon } from 'lucide-vue-next'
+import { formatBytes, getThumbFilepath } from '@shared-ui/utils/file'
+
+const ImageLightbox = defineAsyncComponent(() => import('@shared-ui/components/ImageLightbox.vue'))
+
+const props = defineProps({
   attachments: {
     type: Array,
     required: true
@@ -44,18 +64,29 @@ defineProps({
 })
 
 const failedThumbnails = ref(new Set())
+const lightboxIndex = ref(null)
+const lightboxOpen = ref(false)
 
 const isImage = (attachment) => {
   return attachment.content_type && attachment.content_type.startsWith('image/')
 }
 
 const getThumbnailUrl = (attachment) => {
-  if (!isImage(attachment) || failedThumbnails.value.has(attachment.uuid)) return attachment.url
-  return attachment.thumbnail_url || getThumbFilepath(attachment.url)
+  const thumbnail = attachment.thumbnail_url || getThumbFilepath(attachment.url)
+  if (!thumbnail || failedThumbnails.value.has(thumbnail)) return ''
+  if (thumbnail === attachment.url && !thumbnail.startsWith('blob:')) return ''
+  return thumbnail
 }
 
-const openImage = (url) => {
-  window.open(url, '_blank', 'noopener,noreferrer')
+const images = computed(() => props.attachments
+  .filter(attachment => isImage(attachment) && attachment.url)
+  .map(attachment => ({ ...attachment, thumbnail_url: getThumbnailUrl(attachment) })))
+
+const openImage = (attachment) => {
+  const index = images.value.findIndex(image => image.uuid === attachment.uuid)
+  if (index === -1) return
+  lightboxIndex.value = index
+  lightboxOpen.value = true
 }
 
 const downloadFile = (attachment) => {

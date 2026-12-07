@@ -18,7 +18,7 @@
 <script setup>
 import { ref, computed } from 'vue'
 import BubbleAttachmentItem from '@/features/conversation/message/attachment/BubbleAttachmentItem.vue'
-import ImageLightbox from '@/components/ImageLightbox.vue'
+import ImageLightbox from '@shared-ui/components/ImageLightbox.vue'
 
 const props = defineProps({
   attachments: { type: Array, required: true }

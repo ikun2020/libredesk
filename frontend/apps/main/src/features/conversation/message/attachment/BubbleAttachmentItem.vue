@@ -9,20 +9,25 @@
               ? ''
               : 'flex flex-col items-center justify-between bg-muted/40 hover:bg-muted p-2'
           "
+          :role="isImage ? 'button' : undefined"
+          :tabindex="isImage ? 0 : undefined"
+          :aria-label="isImage ? attachment.name : undefined"
           @click="onClick"
+          @keydown.enter.self.prevent="onClick"
+          @keydown.space.self.prevent="onClick"
         >
           <template v-if="isImage">
             <img
+              v-if="thumbnailUrl && !thumbFailed"
               ref="thumbnailEl"
-              :src="
-                thumbFailed
-                  ? attachment.url
-                  : attachment.thumbnail_url || getThumbFilepath(attachment.url)
-              "
+              :src="thumbnailUrl"
               :alt="attachment.name"
               class="w-full h-full object-cover"
               @error="thumbFailed = true"
             />
+            <div v-else class="grid size-full place-items-center bg-muted" aria-hidden="true">
+              <FileImage class="size-6 text-muted-foreground" />
+            </div>
             <div
               class="absolute inset-x-0 top-0 flex items-start justify-between gap-2 px-2 pt-1.5 pb-5 bg-gradient-to-b from-black/75 via-black/40 to-transparent transition-opacity pointer-events-none can-hover:opacity-0 can-hover:group-hover/attachment:opacity-100 can-hover:group-focus-within/attachment:opacity-100"
             >
@@ -90,18 +95,19 @@ const showAudio = ref(false)
 const thumbFailed = ref(false)
 const thumbnailEl = ref(null)
 
-watch(
-  () => props.attachment.url,
-  () => {
-    thumbFailed.value = false
-  }
-)
-
 const shortName = (name) => (name || '').substring(0, 40)
 
 const isImage = computed(() => (props.attachment.content_type || '').startsWith('image/'))
 
 const isAudio = computed(() => (props.attachment.content_type || '').startsWith('audio/'))
+const thumbnailUrl = computed(() => {
+  const { url, thumbnail_url } = props.attachment
+  if (url?.startsWith('blob:')) return url
+  const thumbnail = thumbnail_url || getThumbFilepath(url)
+  return thumbnail === url ? '' : thumbnail
+})
+
+watch(thumbnailUrl, () => { thumbFailed.value = false })
 
 const ext = computed(() => {
   const parts = (props.attachment.name || '').split('.')

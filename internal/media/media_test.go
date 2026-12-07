@@ -30,11 +30,14 @@ func TestGetPreviewURLKeepsOriginalSignature(t *testing.T) {
 	want, _ := url.Parse(original)
 	q := got.Query()
 	if got.Scheme != want.Scheme || got.Host != want.Host || got.Path != want.Path ||
-		q.Get("sig") != want.Query().Get("sig") || q.Get("exp") != want.Query().Get("exp") || q.Get("preview") != "1" {
+		q.Get("sig") != want.Query().Get("sig") || q.Get("exp") != want.Query().Get("exp") || q.Get("preview") != models.ImagePreviewVersion {
 		t.Fatalf("preview URL does not preserve the signed attachment: %q", got)
 	}
-	if m.GetPreviewURL(original, "image/jpeg", 1024) != "" || m.GetPreviewURL(original, "image/gif", 1<<20) != "" {
-		t.Fatal("small images and GIFs must keep their original URL")
+	if m.GetPreviewURL(original, "image/jpeg", 1024) == "" {
+		t.Fatal("small still images need preview URLs")
+	}
+	if m.GetPreviewURL(original, "image/gif", 1<<20) != "" {
+		t.Fatal("animated formats must not get preview URLs")
 	}
 	m.store = previewTestStore{name: "s3"}
 	if m.GetPreviewURL(original, "image/jpeg", 1<<20) != "" {

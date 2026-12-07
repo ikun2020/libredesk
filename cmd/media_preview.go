@@ -8,10 +8,7 @@ import (
 	mmodels "github.com/abhinavxd/libredesk/internal/media/models"
 )
 
-const (
-	previewCacheEntries = 16
-	previewMaxBytes     = 1 << 20
-)
+const previewCacheEntries = 16
 
 type previewCacheEntry struct {
 	path    string
@@ -38,34 +35,34 @@ func (c *mediaPreviewCache) lookup(path string) (image.Preview, bool) {
 	return image.Preview{}, false
 }
 
-func (c *mediaPreviewCache) load(path, contentType string) image.Preview {
+func (c *mediaPreviewCache) load(path, contentType string) (preview image.Preview, busy bool) {
 	if preview, found := c.lookup(path); found {
-		return preview
+		return preview, false
 	}
 	if !c.encoding.TryLock() {
-		return image.Preview{}
+		return image.Preview{}, true
 	}
 	defer c.encoding.Unlock()
 	if preview, found := c.lookup(path); found {
-		return preview
+		return preview, false
 	}
 
 	file, err := os.Open(path)
 	if err != nil {
-		return image.Preview{}
+		return image.Preview{}, false
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || !mmodels.CanPreviewImage(contentType, int(info.Size())) {
-		return image.Preview{}
+		return image.Preview{}, false
 	}
-	preview, err := image.CreatePreview(file)
-	if err != nil || len(preview.Data) > previewMaxBytes || int64(len(preview.Data)) >= info.Size() {
+	preview, err = image.CreatePreview(file)
+	if err != nil {
 		preview = image.Preview{}
 	}
 	c.mu.Lock()
 	c.entries[c.next] = previewCacheEntry{path: path, preview: preview}
 	c.next = (c.next + 1) % len(c.entries)
 	c.mu.Unlock()
-	return preview
+	return preview, false
 }

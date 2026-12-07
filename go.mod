@@ -3,6 +3,7 @@ module github.com/abhinavxd/libredesk
 go 1.27.3
 
 require (
+	github.com/HugoSmits86/nativewebp v1.3.0
 	github.com/SherClockHolmes/webpush-go v1.4.0
 	github.com/abhinavxd/ssrfguard v0.1.0
 	github.com/alicebob/miniredis/v2 v2.33.0

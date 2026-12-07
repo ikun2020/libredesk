@@ -258,8 +258,13 @@ func serveMediaFile(r *fastglue.Request, app *App, uuid string, media *mmodels.M
 	}
 
 	forceDownload := string(r.RequestCtx.QueryArgs().Peek("download")) == "1"
+	previewVersion := string(r.RequestCtx.QueryArgs().Peek("preview"))
+	strictPreview := previewVersion == mmodels.ImagePreviewVersion
 
 	consts := app.consts.Load().(*constants)
+	if strictPreview && (consts.UploadProvider != "fs" || forceDownload || strings.HasPrefix(uuid, image.ThumbPrefix) || !mmodels.CanPreviewImage(media.ContentType, media.Size)) {
+		return sendUnavailableMediaPreview(r, false)
+	}
 	switch consts.UploadProvider {
 	case "fs":
 		// Older rows hold content types exactly as the client sent them.
@@ -267,9 +272,10 @@ func serveMediaFile(r *fastglue.Request, app *App, uuid string, media *mmodels.M
 		disposition := mmodels.ContentDisposition(contentType)
 		path := filepath.Join(ko.String("upload.fs.upload_path"), uuid)
 		cacheControl := fmt.Sprintf("%s, max-age=%d, immutable", cacheVisibility(media.Private), int(mediaCacheTTL.Seconds()))
-		if !forceDownload && !strings.HasPrefix(uuid, image.ThumbPrefix) &&
-			string(r.RequestCtx.QueryArgs().Peek("preview")) == "1" && mmodels.CanPreviewImage(contentType, media.Size) {
-			if preview := app.mediaPreviews.load(path, contentType); len(preview.Data) > 0 {
+		if strictPreview || (!forceDownload && previewVersion == "1" && !strings.HasPrefix(uuid, image.ThumbPrefix) &&
+			media.Size >= 256<<10 && mmodels.CanPreviewImage(contentType, media.Size)) {
+			preview, busy := app.mediaPreviews.load(path, contentType)
+			if len(preview.Data) > 0 && (strictPreview || len(preview.Data) < media.Size) {
 				h := &r.RequestCtx.Response.Header
 				h.Set("Content-Type", preview.ContentType)
 				h.Set("Content-Disposition", mmodels.DispositionInline)
@@ -278,7 +284,10 @@ func serveMediaFile(r *fastglue.Request, app *App, uuid string, media *mmodels.M
 				r.RequestCtx.Response.SetBodyRaw(preview.Data)
 				return nil
 			}
-			// A fallback can be temporary when the preview worker is busy.
+			if strictPreview {
+				return sendUnavailableMediaPreview(r, busy)
+			}
+			// Legacy preview URLs may fall back to the original.
 			cacheControl = cacheVisibility(media.Private) + ", max-age=60"
 		}
 		if forceDownload {
@@ -303,6 +312,17 @@ func serveMediaFile(r *fastglue.Request, app *App, uuid string, media *mmodels.M
 		}
 		r.RequestCtx.Response.Header.Set("Cache-Control", "no-store")
 		r.RequestCtx.Redirect(url, http.StatusFound)
+	}
+	return nil
+}
+
+func sendUnavailableMediaPreview(r *fastglue.Request, busy bool) error {
+	r.RequestCtx.Response.Header.Set("Cache-Control", "no-store")
+	if busy {
+		r.RequestCtx.Response.Header.Set("Retry-After", "1")
+		r.RequestCtx.SetStatusCode(http.StatusServiceUnavailable)
+	} else {
+		r.RequestCtx.SetStatusCode(http.StatusNotFound)
 	}
 	return nil
 }

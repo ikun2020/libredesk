@@ -76,18 +76,18 @@ func TestServeMediaFilePreviewsExistingImageAndPreservesOriginal(t *testing.T) {
 		}
 		return &req.RequestCtx.Response
 	}
-	view := serve(t, "?preview=1")
+	view := serve(t, "?preview="+mmodels.ImagePreviewVersion)
 	cfg, format, err := stdimage.DecodeConfig(bytes.NewReader(view.Body()))
-	if err != nil || format != "jpeg" || cfg.Width != 1600 || cfg.Height >= 1000 {
+	if err != nil || format != "webp" || cfg.Width != 1900 || cfg.Height != 1000 {
 		t.Fatalf("invalid preview: size=%dx%d format=%s err=%v", cfg.Width, cfg.Height, format, err)
 	}
-	if len(view.Body()) >= input.Len() || string(view.Header.ContentType()) != "image/jpeg" ||
+	if len(view.Body()) >= input.Len() || string(view.Header.ContentType()) != "image/webp" ||
 		!strings.HasPrefix(string(view.Header.Peek("Cache-Control")), "private,") {
 		t.Fatal("preview must be smaller, correctly typed, and privately cached")
 	}
 	t.Logf("compressed preview uses %d bytes instead of %d", len(view.Body()), input.Len())
 	if !bytes.Equal(view.Body(), serve(t, "?preview=1").Body()) {
-		t.Fatal("repeated preview changed")
+		t.Fatal("legacy preview must continue serving the rendition")
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(input.Bytes(), got) {
 		t.Fatal("preview changed the stored original")
@@ -104,6 +104,50 @@ func TestServeMediaFilePreviewsExistingImageAndPreservesOriginal(t *testing.T) {
 			t.Fatal("explicit download must select the original attachment")
 		}
 	})
+}
+
+func TestStrictMediaPreviewNeverServesOriginal(t *testing.T) {
+	const uuid = "0b7a3c1e-2f4d-4b8a-9c6e-1d2f3a4b5c6e"
+	dir := t.TempDir()
+	original := []byte("invalid image")
+	if err := os.WriteFile(filepath.Join(dir, uuid), original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ko.Set("upload.fs.upload_path", dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ko.Delete("upload.fs.upload_path") })
+	for _, tt := range []struct {
+		name, provider, contentType, id, suffix string
+		busy                                    bool
+		status                                  int
+	}{
+		{"worker busy", "fs", "image/jpeg", uuid, "", true, fasthttp.StatusServiceUnavailable},
+		{"damaged original", "fs", "image/jpeg", uuid, "", false, fasthttp.StatusNotFound},
+		{"unsupported format", "fs", "image/gif", uuid, "", false, fasthttp.StatusNotFound},
+		{"thumbnail path", "fs", "image/jpeg", "thumb_" + uuid, "", false, fasthttp.StatusNotFound},
+		{"mixed download request", "fs", "image/jpeg", uuid, "&download=1", false, fasthttp.StatusNotFound},
+		{"S3 route", "s3", "image/jpeg", uuid, "", false, fasthttp.StatusNotFound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			app := &App{}
+			app.consts.Store(&constants{UploadProvider: tt.provider})
+			if tt.busy {
+				app.mediaPreviews.encoding.Lock()
+				defer app.mediaPreviews.encoding.Unlock()
+			}
+			req := &fastglue.Request{RequestCtx: &fasthttp.RequestCtx{}, Context: app}
+			req.RequestCtx.Request.SetRequestURI("/uploads/" + tt.id + "?preview=" + mmodels.ImagePreviewVersion + tt.suffix)
+			media := &mmodels.Media{UUID: uuid, ContentType: tt.contentType, Filename: "original", Size: len(original), Private: true}
+			if err := serveMediaFile(req, app, tt.id, media); err != nil {
+				t.Fatal(err)
+			}
+			res := &req.RequestCtx.Response
+			if res.StatusCode() != tt.status || string(res.Header.Peek("Cache-Control")) != "no-store" || len(res.Body()) != 0 {
+				t.Fatalf("unavailable preview returned status %d, %d bytes, Cache-Control %q", res.StatusCode(), len(res.Body()), res.Header.Peek("Cache-Control"))
+			}
+		})
+	}
 }
 
 func TestServeMediaFileSandboxesDownloads(t *testing.T) {

@@ -21,6 +21,7 @@ const (
 
 	ContentTypeOctetStream = "application/octet-stream"
 	ContentTypePDF         = "application/pdf"
+	ImagePreviewVersion    = "2"
 )
 
 // IsPublicModel reports whether media linked to the model type is served without authentication.
@@ -73,9 +74,9 @@ func NormalizeContentType(contentType string) string {
 	return mediaType
 }
 
-// CanPreviewImage limits compression to large, browser-native raster images.
+// CanPreviewImage limits compression to supported raster images and bounds the input size.
 func CanPreviewImage(contentType string, size int) bool {
-	if size < 256<<10 || size > 20<<20 {
+	if size <= 0 || size > 20<<20 {
 		return false
 	}
 	switch NormalizeContentType(contentType) {

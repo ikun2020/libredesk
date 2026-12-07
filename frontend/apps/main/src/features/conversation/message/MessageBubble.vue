@@ -375,7 +375,7 @@ import { useWorkspaceDateTime } from '@main/composables/useWorkspaceDateTime'
 import { Avatar, AvatarFallback, AvatarImage } from '@shared-ui/components/ui/avatar'
 import { Letter } from 'vue-letter'
 import { allowedCssProperties } from 'lettersanitizer'
-import ImageLightbox from '@/components/ImageLightbox.vue'
+import ImageLightbox from '@shared-ui/components/ImageLightbox.vue'
 import BubbleAttachmentPreview from '@main/features/conversation/message/attachment/BubbleAttachmentPreview.vue'
 import MessageEnvelope from './MessageEnvelope.vue'
 import CSATResponseDisplay from './CSATResponseDisplay.vue'
@@ -658,7 +658,7 @@ const refreshInlineImages = () => {
     .map(el => ({
       url: el.getAttribute('src'),
       name: el.getAttribute('alt') || '',
-      previewUrl: el.complete && el.naturalWidth > 0 ? el.currentSrc || el.src : ''
+      previewUrl: el.currentSrc || el.src
     }))
     .filter((img) => img.url)
 }

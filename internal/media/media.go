@@ -304,7 +304,7 @@ func (m *Manager) GetPreviewURL(originalURL, contentType string, size int) strin
 		return ""
 	}
 	q := u.Query()
-	q.Set("preview", "1")
+	q.Set("preview", models.ImagePreviewVersion)
 	u.RawQuery = q.Encode()
 	return u.String()
 }

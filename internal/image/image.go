@@ -8,9 +8,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
-	"image/png"
+	"image/color"
 	"io"
+	"math"
 
+	"github.com/HugoSmits86/nativewebp"
 	"github.com/disintegration/imaging"
 	"github.com/gabriel-vasile/mimetype"
 
@@ -27,8 +29,10 @@ const (
 	// AvatarMaxDim caps an avatar's longest edge. The largest render is the 128px `lg` variant, at up to 4x DPI.
 	AvatarMaxDim       = 512
 	avatarJPEGQuality  = 85
-	previewMaxDim      = 1600
-	previewJPEGQuality = 84
+	previewMaxDim      = 4096
+	previewMaxPixels   = 4_000_000
+	previewMaxBytes    = 512 << 10
+	previewFallbackDim = 1200
 )
 
 var (
@@ -117,15 +121,63 @@ func CreatePreview(r io.ReadSeeker) (Preview, error) {
 	if err != nil {
 		return Preview{}, err
 	}
-	view := imaging.Fit(img, previewMaxDim, previewMaxDim, imaging.Lanczos)
-	var out bytes.Buffer
-	contentType := "image/jpeg"
-	if view.Opaque() {
-		err = imaging.Encode(&out, view, imaging.JPEG, imaging.JPEGQuality(previewJPEGQuality))
+	// Preserve the width of tall screenshots within a bounded pixel budget.
+	w, h := img.Bounds().Dx(), img.Bounds().Dy()
+	scale := min(1, float64(previewMaxDim)/float64(max(w, h)), math.Sqrt(float64(previewMaxPixels)/float64(w*h)))
+	view := imaging.Resize(img, max(1, int(float64(w)*scale)), max(1, int(float64(h)*scale)), imaging.Lanczos)
+	opaque := view.Opaque()
+	if !opaque || (format != "jpeg" && previewHasLimitedColors(view)) {
+		if preview, err := encodePreview(view, true, 0); err == nil && len(preview.Data) <= previewMaxBytes {
+			return preview, nil
+		}
+	}
+	if opaque {
+		if preview, err := encodePreview(view, false, 88); err == nil && len(preview.Data) <= previewMaxBytes {
+			return preview, nil
+		}
+	}
+	if !opaque && max(view.Bounds().Dx(), view.Bounds().Dy()) <= previewFallbackDim {
+		return Preview{}, fmt.Errorf("encoded preview exceeds %d bytes or encoding failed", previewMaxBytes)
+	}
+	view = imaging.Fit(view, previewFallbackDim, previewFallbackDim, imaging.Lanczos)
+	preview, err := encodePreview(view, !opaque, 80)
+	if err != nil {
+		return Preview{}, err
+	}
+	if len(preview.Data) > previewMaxBytes {
+		return Preview{}, fmt.Errorf("encoded preview exceeds %d bytes", previewMaxBytes)
+	}
+	return preview, nil
+}
+
+// Screenshots and diagrams often use a much smaller set of colors than photos.
+// A bounded sample avoids encoding every photographic image twice.
+func previewHasLimitedColors(view *image.NRGBA) bool {
+	const samples, maxColors = 32, 256
+	colors := make(map[color.NRGBA]struct{})
+	width, height := view.Bounds().Dx(), view.Bounds().Dy()
+	for y := range samples {
+		for x := range samples {
+			colors[view.NRGBAAt(x*width/samples, y*height/samples)] = struct{}{}
+			if len(colors) > maxColors {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func encodePreview(view *image.NRGBA, lossless bool, quality int) (Preview, error) {
+	var (
+		out         bytes.Buffer
+		contentType = "image/jpeg"
+		err         error
+	)
+	if lossless {
+		contentType = "image/webp"
+		err = nativewebp.Encode(&out, view, &nativewebp.Options{CompressionLevel: nativewebp.BestSpeed})
 	} else {
-		contentType = "image/png"
-		encoder := png.Encoder{CompressionLevel: png.BestSpeed}
-		err = encoder.Encode(&out, view)
+		err = imaging.Encode(&out, view, imaging.JPEG, imaging.JPEGQuality(quality))
 	}
 	if err != nil {
 		return Preview{}, err
