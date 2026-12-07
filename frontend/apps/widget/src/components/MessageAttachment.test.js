@@ -20,6 +20,7 @@ afterEach(() => {
   host?.remove()
   restoreParent?.()
   app = host = restoreParent = undefined
+  vi.restoreAllMocks()
   vi.useRealTimers()
 })
 
@@ -57,7 +58,7 @@ it('keeps a broken or missing thumbnail clickable without loading the original',
   expect(document.querySelector('img[src="/uploads/broken"], img[src="/thumb/broken"]')).toBeNull()
 })
 
-function mountEmbedded(supportsPageViewer = true) {
+function mountEmbedded({ supportsPageViewer = true, appUA, imageOverrides = {} } = {}) {
   const originalParent = Object.getOwnPropertyDescriptor(window, 'parent')
   const originalLocation = window.location.href
   const sibling = { postMessage: vi.fn() }
@@ -66,12 +67,18 @@ function mountEmbedded(supportsPageViewer = true) {
   Object.defineProperty(window, 'parent', { configurable: true, value: parent })
   const params = new URLSearchParams({ parent_origin: parentOrigin })
   if (supportsPageViewer) params.set('image_viewer', '1')
+  if (appUA) {
+    jsdom.reconfigure({ url: 'https://support.example.test/' })
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(appUA)
+    params.set('integration', 'support-sync')
+  }
   window.history.replaceState(null, '', `/widget?${params}`)
   restoreParent = () => {
     Object.defineProperty(window, 'parent', originalParent)
+    if (appUA) jsdom.reconfigure({ url: originalLocation })
     window.history.replaceState(null, '', originalLocation)
   }
-  const image = { name: 'Image', url: '/uploads/image?sig=example', preview_url: '/preview/image', thumbnail_url: '/thumb/image' }
+  const image = { name: 'Image', url: '/uploads/image?sig=example', preview_url: '/preview/image', thumbnail_url: '/thumb/image', ...imageOverrides }
   mount([{ ...image, uuid: 'image', content_type: 'image/png' }])
   const attachment = host.querySelector('button')
   attachment.click()
@@ -107,7 +114,7 @@ it('sends signed attachment URLs directly to the separate viewer and restores fo
 })
 
 it('opens the in-chat preview immediately with older embedding scripts', async () => {
-  const { parent } = mountEmbedded(false)
+  const { parent } = mountEmbedded({ supportsPageViewer: false })
   expect(parent.postMessage).not.toHaveBeenCalled()
   await vi.waitFor(() => expect(viewerSrc()).toBe('/preview/image'), { timeout: 5000 })
 })
@@ -120,4 +127,26 @@ it('falls back to the in-chat preview when the separate viewer cannot load', asy
 
   expect(parent.postMessage).toHaveBeenLastCalledWith({ type: 'CLOSE_WIDGET_IMAGE_VIEWER', id }, parentOrigin)
   await vi.waitFor(() => expect(viewerSrc()).toBe('/preview/image'), { timeout: 5000 })
+})
+
+it.each(['OPWIN/1.6.3', 'OPAND/1.6.3', 'OPMAC/1.6.3'])('uses the existing native image viewer for %s', (appUA) => {
+  const { parent, parentOrigin, image } = mountEmbedded({ supportsPageViewer: false, appUA })
+  expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith({
+    type: 'OPNANA_IMAGE', url: new URL(image.preview_url, window.location.href).href
+  }, parentOrigin)
+  expect(viewer()).toBeNull()
+
+  host.querySelectorAll('button')[1].click()
+  expect(parent.postMessage).toHaveBeenLastCalledWith({
+    type: 'OPNANA_IMAGE', url: new URL(image.url, window.location.href).href
+  }, parentOrigin)
+})
+
+it('keeps third-party image URLs inside the chat instead of forwarding them to the app host', async () => {
+  const { parent, image } = mountEmbedded({
+    supportsPageViewer: false, appUA: 'OPWIN/1.6.3', imageOverrides: { preview_url: 'https://media.example.test/image' }
+  })
+  expect(parent.postMessage).not.toHaveBeenCalled()
+  expect(host.querySelectorAll('button')).toHaveLength(1)
+  await vi.waitFor(() => expect(viewerSrc()).toBe(image.preview_url))
 })

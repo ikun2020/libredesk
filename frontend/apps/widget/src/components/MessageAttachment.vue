@@ -3,28 +3,38 @@
     <div
       v-for="attachment in attachments"
       :key="attachment.uuid"
-      class="flex items-center cursor-pointer"
+      class="flex cursor-pointer"
+      :class="nativeAppOrigin && isImage(attachment) ? 'flex-col items-start gap-1' : 'items-center'"
     >
-      <button
-        v-if="isImage(attachment)"
-        type="button"
-        class="rounded-md text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        :aria-label="attachment.name || $t('globals.terms.image', 1)"
-        :disabled="!attachment.url"
-        @click="openImage(attachment, $event.currentTarget)"
-      >
-        <img
-          v-if="getThumbnailUrl(attachment)"
-          :src="getThumbnailUrl(attachment)"
-          alt=""
-          class="max-h-32 max-w-48 rounded-md object-cover"
-          @error="failedThumbnails.add($event.target.getAttribute('src'))"
-        />
-        <span v-else class="flex max-w-48 items-center gap-2 rounded-md border border-current/20 px-3 py-2">
-          <ImageIcon class="size-4 shrink-0" aria-hidden="true" />
-          <span class="truncate">{{ attachment.name || $t('globals.terms.image', 1) }}</span>
-        </span>
-      </button>
+      <template v-if="isImage(attachment)">
+        <button
+          type="button"
+          class="rounded-md text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          :aria-label="attachment.name || $t('globals.terms.image', 1)"
+          :disabled="!attachment.url"
+          @click="openImage(attachment, $event.currentTarget)"
+        >
+          <img
+            v-if="getThumbnailUrl(attachment)"
+            :src="getThumbnailUrl(attachment)"
+            alt=""
+            class="max-h-32 max-w-48 rounded-md object-cover"
+            @error="failedThumbnails.add($event.target.getAttribute('src'))"
+          />
+          <span v-else class="flex max-w-48 items-center gap-2 rounded-md border border-current/20 px-3 py-2">
+            <ImageIcon class="size-4 shrink-0" aria-hidden="true" />
+            <span class="truncate">{{ attachment.name || $t('globals.terms.image', 1) }}</span>
+          </span>
+        </button>
+        <button
+          v-if="nativeAppOrigin && nativeImageURL(attachment.preview_url) && nativeImageURL(attachment.url)"
+          type="button"
+          class="rounded-md px-1 text-xs underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          @click="openNativeImage(attachment.url)"
+        >
+          {{ $t('conversation.viewOriginalImage') }}
+        </button>
+      </template>
 
       <div
         v-else
@@ -67,6 +77,41 @@ const failedThumbnails = ref(new Set())
 const lightboxIndex = ref(null)
 const lightboxOpen = ref(false)
 
+const params = new URLSearchParams(window.location.search)
+const parentOrigin = getParentOrigin(params.get('parent_origin'))
+const nativeAppOrigin = parentOrigin.startsWith('https://') &&
+  params.get('image_viewer') !== '1' && ['lite', 'support-sync'].includes(params.get('integration')) &&
+  /^OP(?:WIN|AND|MAC)\/\d/.test(navigator.userAgent) ? parentOrigin : ''
+
+function getParentOrigin(origin) {
+  if (window.parent === window || !/^https?:\/\//.test(origin ?? '')) return ''
+  try {
+    return new URL(origin).origin === origin ? origin : ''
+  } catch {
+    return ''
+  }
+}
+
+function nativeImageURL(value) {
+  if (typeof value !== 'string' || !value) return ''
+  try {
+    const url = new URL(value, window.location.href)
+    return url.protocol === 'https:' && url.origin === window.location.origin &&
+      !url.username && !url.password ? url.href : ''
+  } catch {
+    return ''
+  }
+}
+
+function openNativeImage(value) {
+  if (!nativeAppOrigin) return false
+  const url = nativeImageURL(value)
+  if (!url) return false
+  // OPNANA's bundled WebView host already handles this message from the chat iframe.
+  window.parent.postMessage({ type: 'OPNANA_IMAGE', url }, nativeAppOrigin)
+  return true
+}
+
 const isImage = (attachment) => {
   return attachment.content_type && attachment.content_type.startsWith('image/')
 }
@@ -91,15 +136,7 @@ const openLocalLightbox = (index) => {
 
 const openPageImageViewer = (index, trigger) => {
   const parent = window.parent
-  const params = new URLSearchParams(window.location.search)
-  if (parent === window || params.get('image_viewer') !== '1') return false
-  const parentOrigin = params.get('parent_origin')
-  if (!/^https?:\/\//.test(parentOrigin ?? '')) return false
-  try {
-    if (new URL(parentOrigin).origin !== parentOrigin) return false
-  } catch {
-    return false
-  }
+  if (!parentOrigin || params.get('image_viewer') !== '1') return false
   if (closePageImageViewer) return true
 
   const id = crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
@@ -159,7 +196,8 @@ onBeforeUnmount(() => closePageImageViewer?.())
 const openImage = (attachment, trigger) => {
   const index = images.value.findIndex(image => image.uuid === attachment.uuid)
   if (index === -1) return
-  if (!openPageImageViewer(index, trigger)) openLocalLightbox(index)
+  if (openPageImageViewer(index, trigger) || openNativeImage(attachment.preview_url || attachment.url)) return
+  openLocalLightbox(index)
 }
 
 const downloadFile = (attachment) => {
