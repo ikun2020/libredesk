@@ -213,6 +213,7 @@ import CitedMessageContent from './CitedMessageContent.vue'
 import { TypingIndicator } from '@shared-ui/components/TypingIndicator'
 import { containsQuoteMarkers } from '@shared-ui/utils/quotedContent.js'
 import { useStickyScroll } from '@shared-ui/composables'
+import { postToParent } from '@widget/api/index.js'
 
 const PreChatForm = defineAsyncComponent({
   loader: () => import('./PreChatForm.vue'),
@@ -439,6 +440,18 @@ const debouncedUpdateLastSeen = useDebounceFn(() => {
 }, 2000)
 
 const visibility = useDocumentVisibility()
+if (new URLSearchParams(window.location.search).get('image_viewer_warmup') === '1') {
+  watch(
+    () => widgetStore.isOpen && visibility.value === 'visible' && !isLoadingConversation.value &&
+      chatStore.getCurrentConversationMessages.some(message => message.attachments?.some(attachment =>
+        attachment.url && attachment.content_type?.startsWith('image/')
+      )),
+    (hasImages) => {
+      if (hasImages) postToParent({ type: 'PREPARE_WIDGET_IMAGE_VIEWER' })
+    },
+    { immediate: true, flush: 'post' }
+  )
+}
 watch(visibility, (state) => {
   if (state === 'visible' && widgetStore.isOpen && chatStore.currentConversation?.uuid) {
     debouncedUpdateLastSeen()

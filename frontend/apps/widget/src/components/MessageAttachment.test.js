@@ -84,8 +84,8 @@ function mountEmbedded({ supportsPageViewer = true, appUA, imageOverrides = {} }
   attachment.click()
   const id = parent.postMessage.mock.calls[0]?.[0].id
 
-  const receive = (type, { source = parent, origin = parentOrigin, requestId = id } = {}) => {
-    const event = new MessageEvent('message', { origin, data: { type, id: requestId, index: 1 } })
+  const receive = (type, { source = parent, origin = parentOrigin, requestId = id, viewerId } = {}) => {
+    const event = new MessageEvent('message', { origin, data: { type, id: requestId, index: 1, viewerId } })
     Object.defineProperty(event, 'source', { value: source })
     window.dispatchEvent(event)
   }
@@ -117,6 +117,17 @@ it('opens the in-chat preview immediately with older embedding scripts', async (
   const { parent } = mountEmbedded({ supportsPageViewer: false })
   expect(parent.postMessage).not.toHaveBeenCalled()
   await vi.waitFor(() => expect(viewerSrc()).toBe('/preview/image'), { timeout: 5000 })
+})
+
+it('uses the prewarmed frame nonce without sending an attachment to the host', () => {
+  const { parent, parentOrigin, sibling, image, id, receive } = mountEmbedded()
+  receive('WIDGET_IMAGE_VIEWER_TARGET', { viewerId: 'invalid/id' })
+  expect(sibling.postMessage).not.toHaveBeenCalled()
+  receive('WIDGET_IMAGE_VIEWER_TARGET', { viewerId: 'warm-viewer-id' })
+  expect(sibling.postMessage).toHaveBeenCalledExactlyOnceWith({
+    type: 'RENDER_WIDGET_IMAGE_VIEWER', id: 'warm-viewer-id', startIndex: 0, images: [image]
+  }, window.location.origin)
+  expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'OPEN_WIDGET_IMAGE_VIEWER', id }, parentOrigin)
 })
 
 it('falls back to the in-chat preview when the separate viewer cannot load', async () => {

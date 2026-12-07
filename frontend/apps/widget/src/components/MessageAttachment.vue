@@ -159,14 +159,15 @@ const openPageImageViewer = (index, trigger) => {
 
   const onMessage = (event) => {
     if (event.source !== parent || event.origin !== parentOrigin || event.data?.id !== id) return
-    const { type, index: frameIndex } = event.data
+    const { type, index: frameIndex, viewerId = id } = event.data
     if (type === 'WIDGET_IMAGE_VIEWER_TARGET' && !sentGallery && Number.isInteger(frameIndex) && frameIndex >= 0) {
+      if (typeof viewerId !== 'string' || !/^[\w-]{1,128}$/.test(viewerId)) return
       const viewer = parent.frames[frameIndex]
       if (!viewer || viewer === window) return
       sentGallery = true
       // The host page relays frame indexes only. Keep signed attachment URLs in LibreDesk frames.
       viewer.postMessage({
-        type: 'RENDER_WIDGET_IMAGE_VIEWER', id, startIndex: index,
+        type: 'RENDER_WIDGET_IMAGE_VIEWER', id: viewerId, startIndex: index,
         images: gallery.map(({ name, url, preview_url, thumbnail_url }) => ({ name, url, preview_url, thumbnail_url }))
       }, window.location.origin)
     } else if (type === 'WIDGET_IMAGE_VIEWER_SHOWN' && sentGallery) {

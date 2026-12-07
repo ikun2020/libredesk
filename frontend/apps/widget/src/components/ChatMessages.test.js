@@ -3,10 +3,48 @@ import { expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
 import { createPinia } from 'pinia'
 import { createI18n } from 'vue-i18n'
-import api from '@widget/api/index.js'
+import api, * as widgetApi from '@widget/api/index.js'
 import { useChatStore } from '@widget/store/chat.js'
 import { useWidgetStore } from '@widget/store/widget.js'
 import ChatMessages from './ChatMessages.vue'
+
+it('prepares the empty viewer only when an open conversation contains an image', async () => {
+  const pinia = createPinia()
+  const chat = useChatStore(pinia)
+  const widget = useWidgetStore(pinia)
+  const lastSeen = vi.spyOn(chat, 'updateCurrentConversationLastSeen').mockResolvedValue()
+  const notifyParent = vi.spyOn(widgetApi, 'postToParent').mockImplementation(() => {})
+  const path = window.location.href
+  window.history.replaceState(null, '', '/widget?image_viewer_warmup=1')
+  widget.updateConfig({ notice_banner: { enabled: false } })
+  chat.setCurrentConversation({ uuid: 'conversation' })
+  const message = {
+    uuid: 'message', id: 1, author: { id: 1, type: 'agent' },
+    content_type: 'text', content: '', created_at: '2026-11-17T10:00:00Z'
+  }
+  chat.replaceMessages([message])
+  const app = createApp(ChatMessages)
+  app.use(pinia)
+  app.use(createI18n({ legacy: false, locale: 'en', missingWarn: false }))
+  app.mount(document.createElement('div'))
+  try {
+    await nextTick()
+    expect(notifyParent).not.toHaveBeenCalled()
+    widget.setOpen(true)
+    await nextTick()
+    expect(notifyParent).not.toHaveBeenCalled()
+    chat.replaceMessages([{
+      ...message, attachments: [{ uuid: 'image', content_type: 'image/png', url: '/uploads/private?sig=example' }]
+    }])
+    await nextTick()
+    expect(notifyParent).toHaveBeenCalledExactlyOnceWith({ type: 'PREPARE_WIDGET_IMAGE_VIEWER' })
+  } finally {
+    app.unmount()
+    window.history.replaceState(null, '', path)
+    notifyParent.mockRestore()
+    lastSeen.mockRestore()
+  }
+})
 
 it('keeps textarea focus when pressing an AI reply button and still emits the selection', () => {
   const pinia = createPinia()

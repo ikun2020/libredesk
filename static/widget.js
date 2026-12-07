@@ -50,6 +50,7 @@
             this.unreadBadge = null;
             this.isChatVisible = false;
             this.imageViewer = null;
+            this.cancelImageViewerWarmup = null;
             this.widgetSettings = null;
             this.unreadCount = 0;
             this.previewData = null;
@@ -341,6 +342,7 @@
             this.toggleButton.setAttribute('aria-controls', this.iframe.id);
             const url = this.widgetURL();
             url.searchParams.set('image_viewer', '1');
+            url.searchParams.set('image_viewer_warmup', '1');
             this.iframe.src = url.href;
             this.iframeLanguage = this.language;
             this.iframe.title = 'libredesk';
@@ -555,6 +557,9 @@
                 case 'COLLAPSE_WIDGET':
                     this.collapseWidget();
                     break;
+                case 'PREPARE_WIDGET_IMAGE_VIEWER':
+                    this.prepareImageViewer();
+                    break;
                 case 'OPEN_WIDGET_IMAGE_VIEWER':
                     this.openImageViewer(event.data.id);
                     break;
@@ -574,6 +579,7 @@
                     this.deleteCookie(this.getCookieName('visitor'));
                     break;
                 case 'CLEAR_SESSION_TOKEN':
+                    this.closeImageViewer();
                     this.deleteCookie(this.getCookieName('session'));
                     break;
             }
@@ -786,21 +792,60 @@
             this.postToIframe({ type: 'WIDGET_EXPANDED', isExpanded: false });
         }
 
+        prepareImageViewer () {
+            if (!this.widgetLoaded || !this.isChatVisible || document.hidden) return;
+            if (this.imageViewer) {
+                this.imageViewer.warmup = true;
+                return;
+            }
+            if (this.cancelImageViewerWarmup) return;
+
+            const prepare = () => {
+                if (this.cancelImageViewerWarmup !== cancel) return;
+                this.cancelImageViewerWarmup = null;
+                if (this.isChatVisible && !document.hidden) this.createImageViewer(this.randomKey(), null, true);
+            };
+            const useIdleCallback = typeof window.requestIdleCallback === 'function' && typeof window.cancelIdleCallback === 'function';
+            const task = useIdleCallback ? window.requestIdleCallback(prepare, { timeout: 800 }) : setTimeout(prepare, 200);
+            const cancel = () => {
+                if (useIdleCallback) window.cancelIdleCallback(task);
+                else clearTimeout(task);
+                this.cancelImageViewerWarmup = null;
+            };
+            this.cancelImageViewerWarmup = cancel;
+        }
+
         openImageViewer (id) {
             if (!this.isChatVisible || typeof id !== 'string' || !id || id.length > 128 ||
                 /[^A-Za-z0-9_-]/.test(id) || this.imageViewer?.id === id) return;
+
+            const warmup = Boolean(this.cancelImageViewerWarmup || this.imageViewer?.warmup);
+            this.cancelImageViewerWarmup?.();
+            const viewer = this.imageViewer;
+            if (viewer?.id === null && Array.from(window.frames)[viewer.sourceIndex] === this.iframe?.contentWindow) {
+                viewer.id = id;
+                clearTimeout(viewer.timeout);
+                viewer.timeout = setTimeout(() => this.closeImageViewer(), 5000);
+                if (viewer.state === 'ready') this.targetImageViewer(viewer);
+                return;
+            }
+            this.closeImageViewer();
+            this.createImageViewer(id, id, warmup);
+        }
+
+        createImageViewer (viewerId, id, warmup) {
             const source = this.iframe?.contentWindow;
             if (!source) return;
             const sourceIndex = Array.from(window.frames).indexOf(source);
             if (sourceIndex < 0) return;
 
-            this.closeImageViewer();
             const url = this.widgetURL();
             url.searchParams.set('view', 'image');
-            url.searchParams.set('viewer_id', id);
+            url.searchParams.set('viewer_id', viewerId);
             url.searchParams.set('source_frame', String(sourceIndex));
             const frame = document.createElement('iframe');
             frame.title = 'Image preview';
+            frame.referrerPolicy = 'no-referrer';
             frame.setAttribute('aria-hidden', 'true');
             frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
             frame.src = url.href;
@@ -816,20 +861,28 @@
                 visibility: hidden;
                 pointer-events: none;
             `;
-            this.imageViewer = { id, frame, state: 'loading', timeout: setTimeout(() => this.closeImageViewer(), 5000) };
+            this.imageViewer = { id, viewerId, sourceIndex, frame, state: 'loading', warmup, timeout: setTimeout(() => this.closeImageViewer(), 5000) };
             document.body.appendChild(frame);
+        }
+
+        targetImageViewer (viewer) {
+            const index = Array.from(window.frames).indexOf(viewer.frame.contentWindow);
+            if (index < 0) return;
+            viewer.state = 'targeted';
+            const target = { type: 'WIDGET_IMAGE_VIEWER_TARGET', id: viewer.id, index };
+            if (viewer.id !== viewer.viewerId) target.viewerId = viewer.viewerId;
+            this.postToIframe(target);
         }
 
         handleImageViewerMessage (data) {
             const viewer = this.imageViewer;
-            if (data.id !== viewer.id) return;
+            if (data.id !== viewer.viewerId) return;
 
             if (data.type === 'WIDGET_IMAGE_VIEWER_READY' && viewer.state === 'loading') {
-                const index = Array.from(window.frames).indexOf(viewer.frame.contentWindow);
-                if (index < 0) return;
                 viewer.state = 'ready';
-                this.postToIframe({ type: 'WIDGET_IMAGE_VIEWER_TARGET', id: viewer.id, index });
-            } else if (data.type === 'WIDGET_IMAGE_VIEWER_SHOWN' && viewer.state === 'ready') {
+                if (viewer.id) this.targetImageViewer(viewer);
+                else clearTimeout(viewer.timeout);
+            } else if (data.type === 'WIDGET_IMAGE_VIEWER_SHOWN' && viewer.state === 'targeted') {
                 viewer.state = 'shown';
                 clearTimeout(viewer.timeout);
                 viewer.frame.style.visibility = 'visible';
@@ -839,17 +892,19 @@
                 this.postToIframe({ type: 'WIDGET_IMAGE_VIEWER_SHOWN', id: viewer.id });
             } else if (data.type === 'CLOSE_WIDGET_IMAGE_VIEWER') {
                 this.closeImageViewer();
+                if (viewer.warmup && viewer.state === 'shown') this.prepareImageViewer();
             }
         }
 
         closeImageViewer () {
+            this.cancelImageViewerWarmup?.();
             const viewer = this.imageViewer;
             if (!viewer) return;
 
             this.imageViewer = null;
             clearTimeout(viewer.timeout);
             viewer.frame.remove();
-            this.postToIframe({ type: 'WIDGET_IMAGE_VIEWER_CLOSED', id: viewer.id });
+            if (viewer.id) this.postToIframe({ type: 'WIDGET_IMAGE_VIEWER_CLOSED', id: viewer.id });
         }
 
         startPageTracking () {
@@ -1060,11 +1115,13 @@
         }
 
         setUser (jwt) {
+            this.closeImageViewer();
             this.clearPreviews();
             this.postToIframe({ type: 'SET_JWT_TOKEN', jwt: jwt });
         }
 
         setLanguage (language) {
+            if (this.language !== (language || '') && this.imageViewer?.id == null) this.closeImageViewer();
             this.language = language || '';
             if (this.widgetLoaded) {
                 this.postToIframe({ type: 'SET_LANGUAGE', language: this.language });
@@ -1072,6 +1129,7 @@
         }
 
         logout () {
+            this.closeImageViewer();
             this.clearPreviews();
             this.deleteCookie(this.getCookieName('session'));
             this.deleteCookie(this.getCookieName('visitor'));

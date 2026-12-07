@@ -226,6 +226,7 @@ describe('page-sized image viewer', () => {
   }
 
   beforeEach(() => {
+    vi.stubGlobal('requestIdleCallback', undefined)
     widget.renderPreviews.mockRestore()
     widget.widgetSettings = { launcher: { position: 'right', spacing: { side: 20, bottom: 20 } } }
     widget.createElements()
@@ -235,6 +236,117 @@ describe('page-sized image viewer', () => {
   afterEach(() => {
     widget.destroy()
     vi.unstubAllGlobals()
+  })
+
+  test('waits for an idle request from the visible chat before warming an empty viewer', () => {
+    expect(new URL(widget.iframe.src).searchParams.get('image_viewer_warmup')).toBe('1')
+    send('PREPARE_WIDGET_IMAGE_VIEWER')
+    widget.showChat()
+    widget.postToIframe.mockClear()
+    send('PREPARE_WIDGET_IMAGE_VIEWER', { source: window })
+    send('PREPARE_WIDGET_IMAGE_VIEWER', { origin: 'https://other.example' })
+    vi.advanceTimersByTime(200)
+    expect(widget.imageViewer).toBeNull()
+
+    send('PREPARE_WIDGET_IMAGE_VIEWER')
+    send('PREPARE_WIDGET_IMAGE_VIEWER')
+    expect(widget.imageViewer).toBeNull()
+    vi.advanceTimersByTime(200)
+    const { frame, viewerId } = widget.imageViewer
+    expect(new URL(frame.src).searchParams.get('viewer_id')).toBe(viewerId)
+    expect(frame.style.visibility).toBe('hidden')
+    expect(frame.style.pointerEvents).toBe('none')
+    expect(frame.referrerPolicy).toBe('no-referrer')
+
+    send('WIDGET_IMAGE_VIEWER_READY', { source: frame.contentWindow, id: viewerId })
+    send('WIDGET_IMAGE_VIEWER_SHOWN', { source: frame.contentWindow, id: viewerId })
+    vi.advanceTimersByTime(5000)
+    expect(widget.imageViewer.frame).toBe(frame)
+    expect(frame.style.visibility).toBe('hidden')
+    expect(widget.postToIframe).not.toHaveBeenCalled()
+  })
+
+  test('targets the warmed frame only after a click and prepares a fresh frame after it closes', () => {
+    widget.showChat()
+    widget.postToIframe.mockClear()
+    send('PREPARE_WIDGET_IMAGE_VIEWER')
+    vi.advanceTimersByTime(200)
+    const { frame, viewerId } = widget.imageViewer
+    const source = frame.contentWindow
+    send('WIDGET_IMAGE_VIEWER_READY', { source, id: viewerId })
+
+    send('OPEN_WIDGET_IMAGE_VIEWER')
+    expect(widget.imageViewer.frame).toBe(frame)
+    expect(widget.postToIframe).toHaveBeenCalledExactlyOnceWith({
+      type: 'WIDGET_IMAGE_VIEWER_TARGET', id: 'image-id', viewerId, index: Array.from(window.frames).indexOf(source)
+    })
+
+    send('WIDGET_IMAGE_VIEWER_SHOWN', { source })
+    expect(frame.style.visibility).toBe('hidden')
+    send('WIDGET_IMAGE_VIEWER_SHOWN', { source, id: viewerId })
+    expect(frame.style.visibility).toBe('visible')
+    expect(widget.postToIframe).toHaveBeenLastCalledWith({ type: 'WIDGET_IMAGE_VIEWER_SHOWN', id: 'image-id' })
+
+    send('CLOSE_WIDGET_IMAGE_VIEWER', { source, id: viewerId })
+    expect(frame.isConnected).toBe(false)
+    expect(widget.postToIframe).toHaveBeenLastCalledWith({ type: 'WIDGET_IMAGE_VIEWER_CLOSED', id: 'image-id' })
+    expect(widget.imageViewer).toBeNull()
+    vi.advanceTimersByTime(200)
+    expect(widget.imageViewer.viewerId).not.toBe(viewerId)
+    expect(widget.imageViewer.id).toBeNull()
+  })
+
+  test('gives a warmed frame a fresh deadline when clicked before READY', () => {
+    widget.showChat()
+    widget.postToIframe.mockClear()
+    send('PREPARE_WIDGET_IMAGE_VIEWER')
+    vi.advanceTimersByTime(5000)
+    const { frame, viewerId } = widget.imageViewer
+
+    send('OPEN_WIDGET_IMAGE_VIEWER')
+    vi.advanceTimersByTime(500)
+    expect(widget.imageViewer.frame).toBe(frame)
+    expect(widget.postToIframe).not.toHaveBeenCalled()
+
+    send('WIDGET_IMAGE_VIEWER_READY', { source: frame.contentWindow, id: viewerId })
+    expect(widget.postToIframe).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'WIDGET_IMAGE_VIEWER_TARGET', id: 'image-id', viewerId
+    }))
+  })
+
+  test('opens immediately when the click beats idle and cancels the idle task on hide', () => {
+    vi.stubGlobal('requestIdleCallback', vi.fn())
+    vi.stubGlobal('cancelIdleCallback', vi.fn())
+    widget.showChat()
+
+    send('PREPARE_WIDGET_IMAGE_VIEWER')
+    send('OPEN_WIDGET_IMAGE_VIEWER')
+    const { frame } = widget.imageViewer
+    expect(new URL(frame.src).searchParams.get('viewer_id')).toBe('image-id')
+    expect(window.cancelIdleCallback).toHaveBeenCalledTimes(1)
+    window.requestIdleCallback.mock.calls[0][0]()
+    expect(widget.imageViewer.frame).toBe(frame)
+
+    widget.hideChat()
+    widget.showChat()
+    send('PREPARE_WIDGET_IMAGE_VIEWER')
+    widget.hideChat()
+    expect(window.cancelIdleCallback).toHaveBeenCalledTimes(2)
+    window.requestIdleCallback.mock.calls[1][0]()
+    expect(widget.imageViewer).toBeNull()
+  })
+
+  test('drops warmed state on logout without posting a close for a nonexistent request', () => {
+    widget.showChat()
+    widget.postToIframe.mockClear()
+    send('PREPARE_WIDGET_IMAGE_VIEWER')
+    vi.advanceTimersByTime(200)
+    const { frame } = widget.imageViewer
+
+    widget.logout()
+    expect(widget.imageViewer).toBeNull()
+    expect(frame.isConnected).toBe(false)
+    expect(widget.postToIframe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'CLEAR_SESSION' }))
   })
 
   test.each([false, true])('opens a separate overlay while keeping the desktop chat layout (expanded: %s)', expanded => {
