@@ -215,6 +215,7 @@ type mediaStore interface {
 	LinkMessageMediaTx(tx *sqlx.Tx, messageID int, media []mmodels.Media, inlineUUIDs []string, uploadedBy int) error
 	GetByModel(id int, model string) ([]mmodels.Media, error)
 	GetByContentIDs(contentIDs []string, conversationUUID string) ([]mmodels.Media, error)
+	GetWidgetMediaByContentIDs(contentIDs []string, conversationUUID string) ([]mmodels.Media, error)
 	GetDraftInlineMedia(uuid string, conversationID, userID int) (mmodels.Media, error)
 	ContentIDExists(contentID, conversationUUID string) (bool, string, error)
 	Upload(fileName, contentType string, content io.ReadSeeker) (string, string, error)
@@ -615,7 +616,7 @@ func (c *Manager) GetContactUnreadPreviewMessages(contactID, inboxID, limit int)
 	for _, message := range messages {
 		c.SignAvatarURL(&message.Author.AvatarURL)
 		c.SignAttachmentURLs(message.Attachments)
-		c.resolveEditedLiveChatImages(&message)
+		c.resolveWidgetInlineImages(&message)
 		author := message.Author
 		if sender := proactiveSender(message.Meta); sender != "" {
 			author.FirstName = sender
@@ -2432,7 +2433,7 @@ func (m *Manager) GetWidgetMessagePage(conversationUUID string, beforeID int) (W
 	for _, msg := range messages {
 		m.SignAvatarURL(&msg.Author.AvatarURL)
 		m.SignAttachmentURLs(msg.Attachments)
-		m.resolveEditedLiveChatImages(&msg)
+		m.resolveWidgetInlineImages(&msg)
 
 		author := msg.Author
 		if sender := proactiveSender(msg.Meta); sender != "" {

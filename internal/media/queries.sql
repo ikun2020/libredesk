@@ -100,7 +100,15 @@ FROM media m
 INNER JOIN conversation_messages cm ON cm.id = m.model_id
 WHERE m.model_type = 'messages'
   AND m.content_id = ANY($1)
-  AND cm.conversation_id = (SELECT id FROM conversations WHERE uuid = $2::uuid LIMIT 1);
+  AND cm.conversation_id = (SELECT id FROM conversations WHERE uuid = $2::uuid LIMIT 1)
+  AND (NOT $3::boolean OR (
+    cm.private = false
+    AND cm.type IN ('incoming', 'outgoing')
+    AND cm.meta->>'recalled_at' IS NULL
+    AND NOT COALESCE((cm.meta->>'continuity_email')::boolean, false)
+    AND NOT COALESCE((cm.meta->>'is_csat')::boolean, false)
+    AND m.meta->>'message_recalled' IS DISTINCT FROM 'true'
+  ));
 
 -- name: get-draft-inline-media
 SELECT m.id, m.created_at, m.updated_at, m."uuid", m.store, m.filename, m.content_type, m.content_id, m.model_id, m.model_type, m.disposition, m."size", m.meta, m.private, m.uploaded_by

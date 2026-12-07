@@ -202,6 +202,11 @@ func (m *Manager) sendOutgoingMessage(message models.Message) {
 
 	// Convert to OutboundMessage for transport
 	outbound := message.ToOutbound()
+	if inb.Channel() == inbox.ChannelLiveChat {
+		widgetMessage := message
+		m.resolveWidgetInlineImages(&widgetMessage)
+		outbound.Content = widgetMessage.Content
+	}
 
 	if inb.Channel() == inbox.ChannelEmail {
 		inboxRecord, err := m.inboxStore.GetDBRecord(message.InboxID)
@@ -1731,6 +1736,8 @@ func (m *Manager) broadcastMessageToWidgetClients(message *models.Message) {
 
 	m.SignAttachmentURLs(message.Attachments)
 	m.SignAvatarURL(&message.Author.AvatarURL)
+	widgetMessage := *message
+	m.resolveWidgetInlineImages(&widgetMessage)
 	liveChatInbox.BroadcastMessageToClients(message.ConversationUUID, conversation.ContactID, models.ChatMessage{
 		ID:               message.ID,
 		UUID:             message.UUID,
@@ -1739,7 +1746,7 @@ func (m *Manager) broadcastMessageToWidgetClients(message *models.Message) {
 		CreatedAt:        message.CreatedAt,
 		UpdatedAt:        message.UpdatedAt,
 		EditedAt:         message.EditedAt,
-		Content:          message.Content,
+		Content:          widgetMessage.Content,
 		TextContent:      message.TextContent,
 		ContentType:      message.ContentType,
 		Author:           message.Author,

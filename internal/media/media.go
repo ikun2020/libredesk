@@ -228,11 +228,20 @@ func (m *Manager) ContentIDExists(contentID, conversationUUID string) (bool, str
 
 // GetByContentIDs returns media rows matching any of the given content_ids, scoped to the given conversation to prevent cross-conversation lookup.
 func (m *Manager) GetByContentIDs(contentIDs []string, conversationUUID string) ([]models.Media, error) {
+	return m.getByContentIDs(contentIDs, conversationUUID, false)
+}
+
+// GetWidgetMediaByContentIDs limits inline references to messages visible to the visitor.
+func (m *Manager) GetWidgetMediaByContentIDs(contentIDs []string, conversationUUID string) ([]models.Media, error) {
+	return m.getByContentIDs(contentIDs, conversationUUID, true)
+}
+
+func (m *Manager) getByContentIDs(contentIDs []string, conversationUUID string, widgetOnly bool) ([]models.Media, error) {
 	out := []models.Media{}
 	if len(contentIDs) == 0 || conversationUUID == "" {
 		return out, nil
 	}
-	if err := m.queries.GetByContentIDs.Select(&out, pq.Array(contentIDs), conversationUUID); err != nil {
+	if err := m.queries.GetByContentIDs.Select(&out, pq.Array(contentIDs), conversationUUID, widgetOnly); err != nil {
 		m.lo.Error("error fetching media by content_ids", "error", err)
 		return nil, fmt.Errorf("fetching media by content_ids: %w", err)
 	}

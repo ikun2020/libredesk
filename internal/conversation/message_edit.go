@@ -81,8 +81,12 @@ func (m *Manager) ChangeLiveChatMessage(conversationUUID, messageUUID string, ag
 		return nil, m.liveChatMessageChangeError(err)
 	}
 
+	var widgetContent string
 	if !recall {
 		m.RenderArticleReferences(&message)
+		widgetMessage := message
+		m.resolveWidgetInlineImages(&widgetMessage)
+		widgetContent = widgetMessage.Content
 		m.resolveEditedLiveChatImages(&message)
 	}
 	update := map[string]any{
@@ -118,6 +122,9 @@ func (m *Manager) ChangeLiveChatMessage(conversationUUID, messageUUID string, ag
 		widgetUpdate := make(map[string]any, len(update)+2)
 		for key, value := range update {
 			widgetUpdate[key] = value
+		}
+		if !recall {
+			widgetUpdate["content"] = widgetContent
 		}
 		widgetUpdate["conversation_last_message"] = chat.LastChatMessage
 		widgetUpdate["unread_message_count"] = chat.UnreadMessageCount

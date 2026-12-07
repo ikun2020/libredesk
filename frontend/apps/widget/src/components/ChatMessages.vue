@@ -84,13 +84,11 @@
                 v-else-if="message.meta?.ai_article_ids?.length"
                 :html="message.content"
               />
-              <Letter
+              <WidgetMessageHtml
                 v-else
                 :key="message.edited_at || message.uuid"
                 :html="message.content"
-                :allowedSchemas="['cid', 'https', 'http', 'mailto']"
-                :allowed-css-properties="extendedCssProperties"
-                class="native-html [&_pre]:whitespace-pre-wrap [&_code]:whitespace-pre-wrap"
+                :attachments="message.attachments"
               />
               <div
                 v-if="containsQuoteMarkers(message.content)"
@@ -199,8 +197,7 @@ import { useChatStore } from '@widget/store/chat.js'
 import { useUserStore } from '@widget/store/user.js'
 import { useRelativeTime } from '@widget/composables/useRelativeTime.js'
 import { useI18n } from 'vue-i18n'
-import { Letter } from 'vue-letter'
-import { allowedCssProperties } from 'lettersanitizer'
+import WidgetMessageHtml from './WidgetMessageHtml.vue'
 import ScrollToBottomButton from '@shared-ui/components/ScrollToBottomButton'
 import ChatIntro from './ChatIntro.vue'
 import ProactiveMessage from './ProactiveMessage.vue'
@@ -221,8 +218,6 @@ const PreChatForm = defineAsyncComponent({
   loader: () => import('./PreChatForm.vue'),
   loadingComponent: ConversationLoading
 })
-
-const extendedCssProperties = [...allowedCssProperties, 'transform', 'transform-origin']
 
 const props = defineProps({
   showPreChatForm: {

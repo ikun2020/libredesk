@@ -60,7 +60,7 @@ it('keeps a broken or missing thumbnail clickable without loading the original',
   expect(document.querySelector('img[src="/uploads/broken"], img[src="/thumb/broken"]')).toBeNull()
 })
 
-function mountEmbedded({ supportsPageViewer = true, appUA, imageOverrides = {}, cache } = {}) {
+function mountEmbedded({ supportsPageViewer = true, appUA, appImagePreview = false, imageOverrides = {}, cache } = {}) {
   const originalParent = Object.getOwnPropertyDescriptor(window, 'parent')
   const originalLocation = window.location.href
   const sibling = { postMessage: vi.fn() }
@@ -69,6 +69,7 @@ function mountEmbedded({ supportsPageViewer = true, appUA, imageOverrides = {}, 
   Object.defineProperty(window, 'parent', { configurable: true, value: parent })
   const params = new URLSearchParams({ parent_origin: parentOrigin })
   if (supportsPageViewer) params.set('image_viewer', '1')
+  if (appImagePreview) params.set('opnana_image_preview', '1')
   if (appUA) {
     jsdom.reconfigure({ url: 'https://support.example.test/' })
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(appUA)
@@ -183,6 +184,43 @@ it.each(['OPWIN/1.6.3', 'OPAND/1.6.3', 'OPMAC/1.6.3'])('uses the existing native
   expect(parent.postMessage).toHaveBeenLastCalledWith({
     type: 'OPNANA_IMAGE', url: new URL(image.url, window.location.href).href
   }, parentOrigin)
+})
+
+it('provides the original inside the new native preview without rendering or loading it in chat', () => {
+  const { parent, parentOrigin, image } = mountEmbedded({
+    supportsPageViewer: false, appUA: 'OPAND/1.6.5', appImagePreview: true
+  })
+  expect(host.querySelectorAll('button')).toHaveLength(1)
+  expect(host.querySelectorAll('img')).toHaveLength(1)
+  expect(host.querySelector('img').getAttribute('src')).toBe(image.thumbnail_url)
+  expect(viewer()).toBeNull()
+  expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith({
+    type: 'OPNANA_IMAGE',
+    url: new URL(image.preview_url, window.location.href).href,
+    originalUrl: new URL(image.url, window.location.href).href,
+    originalLabel: 'conversation.viewOriginalImage'
+  }, parentOrigin)
+})
+
+it.each([
+  'https://media.example.test/image',
+  'https://account@support.example.test/uploads/image',
+  'http://support.example.test/uploads/image',
+  'https://support.example.test/preview/image'
+])('does not send a second URL for an ineligible original %s', (url) => {
+  const { parent, parentOrigin, image } = mountEmbedded({
+    supportsPageViewer: false, appUA: 'OPWIN/1.6.5', appImagePreview: true, imageOverrides: { url }
+  })
+  expect(host.querySelectorAll('button')).toHaveLength(1)
+  expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith({
+    type: 'OPNANA_IMAGE', url: new URL(image.preview_url, window.location.href).href
+  }, parentOrigin)
+})
+
+it('keeps the standard page viewer when its embedding passes the App capability flag', () => {
+  const { parent, parentOrigin, id } = mountEmbedded({ appUA: 'OPMAC/1.6.5', appImagePreview: true })
+  expect(host.querySelectorAll('button')).toHaveLength(1)
+  expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'OPEN_WIDGET_IMAGE_VIEWER', id }, parentOrigin)
 })
 
 it('keeps third-party image URLs inside the chat instead of forwarding them to the app host', async () => {
