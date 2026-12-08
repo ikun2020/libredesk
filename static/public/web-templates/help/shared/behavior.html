@@ -139,11 +139,36 @@
         }
     }
 
-    if (prose && navigator.clipboard) {
+    if (prose) {
         var copyIcon = '{{ LucideIcon "copy" }}';
         var copiedIcon = '{{ LucideIcon "check" }}';
         var copyLabel = '{{ .L.T "globals.terms.copy" }}';
         var copiedLabel = '{{ .L.T "globals.messages.copied" }}';
+        var clipboard = navigator.clipboard;
+        // Embedded articles may be denied Clipboard API access. Copy during the click in that case.
+        var copySelectionFirst = window.parent !== window || !clipboard;
+
+        function copyWithSelection(text) {
+            var focused = document.activeElement;
+            var field = document.createElement('textarea');
+            field.value = text;
+            field.readOnly = true;
+            field.tabIndex = -1;
+            field.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none';
+            document.body.appendChild(field);
+            try {
+                field.focus({ preventScroll: true });
+                field.select();
+                field.setSelectionRange(0, field.value.length);
+                return document.execCommand('copy');
+            } catch (e) {
+                return false;
+            } finally {
+                field.remove();
+                if (focused) focused.focus({ preventScroll: true });
+            }
+        }
+
         prose.querySelectorAll('pre').forEach(function (pre) {
             var code = pre.querySelector('code');
             if (!code) return;
@@ -154,20 +179,30 @@
             btn.setAttribute('aria-label', copyLabel);
             btn.title = copyLabel;
             var reset;
-            btn.addEventListener('click', function () {
-                navigator.clipboard.writeText(code.innerText).then(function () {
-                    btn.innerHTML = copiedIcon;
-                    btn.setAttribute('data-copied', '');
-                    btn.setAttribute('aria-label', copiedLabel);
-                    btn.title = copiedLabel;
-                    clearTimeout(reset);
-                    reset = setTimeout(function () {
-                        btn.innerHTML = copyIcon;
-                        btn.removeAttribute('data-copied');
-                        btn.setAttribute('aria-label', copyLabel);
-                        btn.title = copyLabel;
-                    }, 1500);
-                }).catch(function () {});
+            btn.addEventListener('click', async function () {
+                var text = code.textContent;
+                var copied = copySelectionFirst && copyWithSelection(text);
+                if (!copied && clipboard) {
+                    try {
+                        await clipboard.writeText(text);
+                        copied = true;
+                    } catch (e) {
+                        if (!copySelectionFirst) copied = copyWithSelection(text);
+                    }
+                }
+                if (!copied) return;
+
+                btn.innerHTML = copiedIcon;
+                btn.setAttribute('data-copied', '');
+                btn.setAttribute('aria-label', copiedLabel);
+                btn.title = copiedLabel;
+                clearTimeout(reset);
+                reset = setTimeout(function () {
+                    btn.innerHTML = copyIcon;
+                    btn.removeAttribute('data-copied');
+                    btn.setAttribute('aria-label', copyLabel);
+                    btn.title = copyLabel;
+                }, 1500);
             });
             pre.appendChild(btn);
         });
