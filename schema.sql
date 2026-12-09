@@ -784,6 +784,7 @@ CREATE TABLE help_articles (
 	status TEXT NOT NULL DEFAULT 'draft',
 	view_count INTEGER NOT NULL DEFAULT 0,
 	ai_enabled BOOLEAN NOT NULL DEFAULT false,
+	show_in_quick_send BOOLEAN NOT NULL DEFAULT false,
 	embedded_fingerprint TEXT NOT NULL DEFAULT '',
 	-- left() caps the indexed body below the 1MB tsvector limit so oversized articles still save.
 	search_tsv TSVECTOR GENERATED ALWAYS AS (

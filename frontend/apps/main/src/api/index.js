@@ -353,6 +353,8 @@ const recallLiveChatMessage = (cuuid, uuid) =>
   http.post(`/api/v1/conversations/${cuuid}/messages/${uuid}/recall`)
 const getConversationMessages = (uuid, params) =>
   http.get(`/api/v1/conversations/${uuid}/messages`, { params, abortOnRoute: true })
+const getQuickSendArticles = (uuid) =>
+  http.get(`/api/v1/conversations/${uuid}/quick-send-articles`, { abortOnRoute: true })
 const sendMessage = (uuid, data) =>
   http.post(`/api/v1/conversations/${uuid}/messages`, data, {
     headers: {
@@ -730,6 +732,7 @@ export default {
   getOverviewTagDistribution,
   getConversationMessage,
   getConversationMessages,
+  getQuickSendArticles,
   getConversationTranscript,
   getTranscriptTemplate,
   getCurrentUser,

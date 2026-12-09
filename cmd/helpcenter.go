@@ -480,6 +480,62 @@ func handleGetArticle(r *fastglue.Request) error {
 	return r.SendEnvelope(helpArticleResponse{Article: article, Translations: translations})
 }
 
+// handleGetQuickSendArticles lists marked articles from the conversation's help center.
+func handleGetQuickSendArticles(r *fastglue.Request) error {
+	var (
+		app   = r.Context.(*App)
+		uuid  = r.RequestCtx.UserValue("uuid").(string)
+		auser = r.RequestCtx.UserValue("user").(amodels.User)
+	)
+
+	user, err := app.user.GetAgentCachedOrLoad(auser.ID)
+	if err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+	conv, err := enforceConversationAccess(app, uuid, user)
+	if err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+	if conv.InboxChannel != livechat.ChannelLiveChat {
+		return r.SendEnvelope([]hcmodels.QuickSendArticle{})
+	}
+	inbox, err := app.inbox.GetDBRecord(conv.InboxID)
+	if err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+	if !inbox.Enabled {
+		return r.SendEnvelope([]hcmodels.QuickSendArticle{})
+	}
+	var config livechat.Config
+	if err := json.Unmarshal(inbox.Config, &config); err != nil {
+		app.lo.Error("error parsing live chat config", "error", err)
+		return sendErrorEnvelope(r, envelope.NewError(envelope.GeneralError, app.i18n.T("globals.messages.somethingWentWrong"), nil))
+	}
+	if config.Help.HelpCenterID == 0 {
+		return r.SendEnvelope([]hcmodels.QuickSendArticle{})
+	}
+	hc, err := app.helpcenter.GetHelpCenterByID(config.Help.HelpCenterID)
+	if err != nil {
+		if envErr, ok := err.(envelope.Error); ok && envErr.ErrorType == envelope.NotFoundError {
+			return r.SendEnvelope([]hcmodels.QuickSendArticle{})
+		}
+		return sendErrorEnvelope(r, err)
+	}
+	if !hc.IsActive {
+		return r.SendEnvelope([]hcmodels.QuickSendArticle{})
+	}
+
+	articles, err := app.helpcenter.GetQuickSendArticles(hc.ID)
+	if err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+	baseURL := helpCenterBaseURL(app, hc)
+	for i, article := range articles {
+		articles[i].Href = baseURL + articlePath(hc, url.PathEscape(article.Locale), url.PathEscape(article.Slug))
+	}
+	return r.SendEnvelope(articles)
+}
+
 // handleCreateArticle creates a new article.
 func handleCreateArticle(r *fastglue.Request) error {
 	var (

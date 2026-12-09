@@ -25,14 +25,28 @@
       >
         <span class="truncate" :title="reply.name">{{ reply.name }}</span>
       </DropdownMenuItem>
+      <template v-if="articles.length">
+        <DropdownMenuSeparator v-if="replies.length" />
+        <DropdownMenuLabel>{{ t('replyBox.quickSendArticles') }}</DropdownMenuLabel>
+        <DropdownMenuItem
+          v-for="article in articles"
+          :key="article.id"
+          :disabled="disabled || selecting"
+          class="max-md:min-h-11"
+          @select.prevent="selectArticle(article)"
+        >
+          <BookOpen class="size-4 shrink-0" aria-hidden="true" />
+          <span class="truncate" :title="article.title">{{ article.title }}</span>
+        </DropdownMenuItem>
+      </template>
     </DropdownMenuContent>
   </DropdownMenu>
 </template>
 
 <script setup>
-import { onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ChevronDown } from 'lucide-vue-next'
+import { BookOpen, ChevronDown } from 'lucide-vue-next'
 import api from '@main/api'
 import { Button } from '@shared-ui/components/ui/button'
 import {
@@ -40,38 +54,65 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger
 } from '@shared-ui/components/ui/dropdown-menu'
 import { useEmitter } from '@main/composables/useEmitter'
 import { EMITTER_EVENTS } from '@main/constants/emitterEvents'
 import { handleHTTPError } from '@shared-ui/utils/http'
 
-const props = defineProps({ disabled: Boolean, fitViewport: Boolean })
+const props = defineProps({ disabled: Boolean, fitViewport: Boolean, liveChatUuid: String })
 const emit = defineEmits(['insert'])
 const { t } = useI18n()
 const emitter = useEmitter()
 const open = ref(false)
 const replies = ref([])
-const status = ref('')
+const articles = ref([])
+const pendingLists = ref(0)
+const loadError = ref('')
 const selecting = ref(false)
 let requestVersion = 0
 
-const setOpen = async (value) => {
+const status = computed(() => {
+  if (loadError.value) return loadError.value
+  if (pendingLists.value) return t('globals.terms.loading')
+  return replies.value.length || articles.value.length ? '' : t('replyBox.noQuickReplies')
+})
+
+const loadItems = async (request, items, version) => {
+  try {
+    const response = await request
+    if (version === requestVersion) items.value = response.data?.data || []
+  } catch (error) {
+    if (version === requestVersion) loadError.value = handleHTTPError(error).message
+  } finally {
+    if (version === requestVersion) pendingLists.value--
+  }
+}
+
+const setOpen = (value) => {
   const version = ++requestVersion
   open.value = value
   selecting.value = false
   if (!value) return
 
   replies.value = []
-  status.value = t('globals.terms.loading')
-  try {
-    const response = await api.searchMacros({ view: 'replying', message_only: true })
-    if (version !== requestVersion) return
-    replies.value = response.data.data || []
-    status.value = replies.value.length ? '' : t('replyBox.noQuickReplies')
-  } catch (error) {
-    if (version === requestVersion) status.value = handleHTTPError(error).message
-  }
+  articles.value = []
+  loadError.value = ''
+  pendingLists.value = props.liveChatUuid ? 2 : 1
+  loadItems(api.searchMacros({ view: 'replying', message_only: true }), replies, version)
+  if (props.liveChatUuid) loadItems(api.getQuickSendArticles(props.liveChatUuid), articles, version)
+}
+
+const selectArticle = (article) => {
+  if (props.disabled || selecting.value) return
+  if (!/^https?:\/\//i.test(article.href)) return
+
+  const link = document.createElement('a')
+  link.href = article.href
+  link.textContent = article.title
+  emit('insert', `<p>${link.outerHTML}</p>`)
+  setOpen(false)
 }
 
 const selectReply = async (id) => {

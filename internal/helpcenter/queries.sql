@@ -134,7 +134,7 @@ WHERE id = $1;
 
 -- name: get-article-by-id
 SELECT a.id, a.created_at, a.updated_at, a.collection_id, a.author_id, a.created_by, a.translation_group_id, a.slug, a.locale, a.title, a.content,
-    a.excerpt, a.meta_title, a.meta_description, a.meta_image_url, a.sort_order, a.status, a.view_count, a.ai_enabled,
+    a.excerpt, a.meta_title, a.meta_description, a.meta_image_url, a.sort_order, a.status, a.view_count, a.ai_enabled, a.show_in_quick_send,
     TRIM(u.first_name || ' ' || COALESCE(u.last_name, '')) AS author_name,
     TRIM(cu.first_name || ' ' || COALESCE(cu.last_name, '')) AS created_by_name,
     (SELECT COUNT(*) FROM help_article_feedback f WHERE f.article_id = a.id AND f.is_helpful) AS helpful_count,
@@ -151,22 +151,23 @@ WHERE a.translation_group_id = (SELECT translation_group_id FROM help_articles W
 ORDER BY a.locale;
 
 -- name: insert-article
-INSERT INTO help_articles (collection_id, author_id, created_by, slug, locale, title, content, excerpt, meta_title, meta_description, meta_image_url, sort_order, status, ai_enabled, translation_group_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE(NULLIF($15, '')::UUID, gen_random_uuid()))
+INSERT INTO help_articles (collection_id, author_id, created_by, slug, locale, title, content, excerpt, meta_title, meta_description, meta_image_url, sort_order, status, ai_enabled, translation_group_id, show_in_quick_send)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE(NULLIF($15, '')::UUID, gen_random_uuid()), COALESCE($16, false))
 RETURNING id, created_at, updated_at, collection_id, author_id, created_by,
     translation_group_id, slug, locale, title, content, excerpt, meta_title,
     meta_description, meta_image_url, sort_order, status, view_count,
-    ai_enabled, embedded_fingerprint, search_tsv;
+    ai_enabled, show_in_quick_send, embedded_fingerprint, search_tsv;
 
 -- name: update-article
 UPDATE help_articles
 SET collection_id = COALESCE($9, collection_id), slug = $2, locale = $3, title = $4, content = $5, sort_order = $6, status = $7, ai_enabled = $8,
-    excerpt = $10, meta_title = $11, meta_description = $12, meta_image_url = $13, author_id = $14, updated_at = NOW()
+    excerpt = $10, meta_title = $11, meta_description = $12, meta_image_url = $13, author_id = $14,
+    show_in_quick_send = COALESCE($15, show_in_quick_send), updated_at = NOW()
 WHERE id = $1
 RETURNING id, created_at, updated_at, collection_id, author_id, created_by,
     translation_group_id, slug, locale, title, content, excerpt, meta_title,
     meta_description, meta_image_url, sort_order, status, view_count,
-    ai_enabled, embedded_fingerprint, search_tsv;
+    ai_enabled, show_in_quick_send, embedded_fingerprint, search_tsv;
 
 -- name: user-is-author-assignable
 SELECT EXISTS(
@@ -441,6 +442,24 @@ JOIN article_collections c ON c.id = a.collection_id AND c.locale = a.locale AND
 WHERE a.status = 'published' AND ($2 = '' OR a.locale = $2)
 ORDER BY a.view_count DESC, a.created_at DESC
 LIMIT $3;
+
+-- name: get-quick-send-articles
+WITH RECURSIVE published_collections AS (
+    SELECT c.id, c.locale FROM article_collections c
+    JOIN help_centers h ON h.id = c.help_center_id
+    WHERE c.help_center_id = $1 AND h.is_active AND c.parent_id IS NULL AND c.is_published
+    UNION
+    SELECT c.id, c.locale FROM article_collections c
+    JOIN published_collections p ON c.parent_id = p.id
+    WHERE c.help_center_id = $1 AND c.is_published
+)
+SELECT a.id, a.title, a.locale, a.slug
+FROM help_articles a
+JOIN published_collections c ON c.id = a.collection_id AND c.locale = a.locale
+JOIN help_centers h ON h.id = $1
+WHERE a.status = 'published' AND a.show_in_quick_send
+    AND (a.locale = h.default_locale OR h.allowed_locales ? a.locale)
+ORDER BY a.title, a.locale, a.id;
 
 -- name: get-published-articles-by-collection
 SELECT a.id, a.created_at, a.updated_at, a.collection_id, a.slug, a.locale, a.title, a.excerpt, '' AS content, a.sort_order, a.status, a.view_count, a.ai_enabled

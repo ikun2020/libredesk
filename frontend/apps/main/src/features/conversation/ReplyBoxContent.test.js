@@ -3,7 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, reactive } from 'vue'
 
 const editorFocus = vi.fn()
-const { searchMacros, getMacro } = vi.hoisted(() => ({ searchMacros: vi.fn(), getMacro: vi.fn() }))
+const { searchMacros, getMacro, getQuickSendArticles } = vi.hoisted(() => ({
+  searchMacros: vi.fn(),
+  getMacro: vi.fn(),
+  getQuickSendArticles: vi.fn()
+}))
 let sendFromEditor
 const conversationStore = reactive({
   current: { uuid: 'conversation-1', inbox_channel: 'livechat' },
@@ -20,7 +24,7 @@ vi.mock('@main/composables/useEmitter', () => ({
   useEmitter: () => ({ emit: vi.fn() })
 }))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key) => key }) }))
-vi.mock('@main/api', () => ({ default: { searchMacros, getMacro } }))
+vi.mock('@main/api', () => ({ default: { searchMacros, getMacro, getQuickSendArticles } }))
 vi.mock('@main/components/editor/ConversationEditor.vue', () => ({
   default: {
     props: ['sendOnEnter', 'insertContent', 'htmlContent'],
@@ -103,7 +107,10 @@ beforeEach(() => {
   onSend.mockClear()
   searchMacros.mockReset()
   getMacro.mockReset()
+  getQuickSendArticles.mockReset()
+  getQuickSendArticles.mockResolvedValue({ data: { data: [] } })
   conversationStore.current.uuid = 'conversation-1'
+  conversationStore.current.inbox_channel = 'livechat'
 })
 
 afterEach(() => {
@@ -295,6 +302,47 @@ describe('quick send', () => {
         (item) => item.textContent.trim())
       expect(labels).toEqual(['Pricing', 'Account help'])
     })
+  })
+
+  it('inserts a selected article as a title link in the reply draft', async () => {
+    const href = 'https://support.example.test/hc/docs/zh-CN/articles/install'
+    getQuickSendArticles.mockResolvedValue({ data: { data: [
+      { id: 2, title: '安装 <Windows> 客户端', href }
+    ] } })
+    await mount({ htmlContent: '<p>请阅读以下说明：</p>' })
+    openQuickSend()
+
+    const articleItem = () => Array.from(document.querySelectorAll('[role="menuitem"]'))
+      .find((item) => item.textContent.trim() === '安装 <Windows> 客户端')
+    await vi.waitFor(() => expect(articleItem()).toBeDefined())
+    expect(getQuickSendArticles).toHaveBeenCalledWith('conversation-1')
+    articleItem().click()
+    await settle()
+
+    const inserted = host.querySelector('[contenteditable]').getAttribute('data-insert-content')
+    const fragment = new DOMParser().parseFromString(inserted, 'text/html')
+    expect(fragment.querySelector('a')?.href).toBe(href)
+    expect(fragment.querySelector('a')?.textContent).toBe('安装 <Windows> 客户端')
+    expect(props.htmlContent).toBe('<p>请阅读以下说明：</p>')
+    expect(onSend).not.toHaveBeenCalled()
+    expect(getMacro).not.toHaveBeenCalled()
+  })
+
+  it('keeps macros available while the article list is pending and after it fails', async () => {
+    let failArticles
+    getQuickSendArticles.mockImplementation(() => new Promise((_resolve, reject) => {
+      failArticles = reject
+    }))
+    await mount()
+    openQuickSend()
+
+    await vi.waitFor(() => {
+      expect(document.querySelector('[role="menuitem"]')?.textContent.trim()).toBe('Payment follow-up')
+    })
+
+    failArticles(new Error('unavailable'))
+    await settle()
+    expect(document.querySelector('[role="menuitem"]')?.textContent.trim()).toBe('Payment follow-up')
   })
 
   it('discards a quick reply that finishes loading after changing conversations', async () => {

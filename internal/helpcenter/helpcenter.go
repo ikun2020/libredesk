@@ -140,6 +140,7 @@ type ArticleRequest struct {
 	SortOrder       int    `json:"sort_order"`
 	Status          string `json:"status"`
 	AIEnabled       bool   `json:"ai_enabled"`
+	ShowInQuickSend *bool  `json:"show_in_quick_send"`
 	CollectionID    *int   `json:"collection_id,omitempty"`
 	AuthorID        *int64 `json:"author_id"`
 	TranslationOfID *int   `json:"translation_of_id,omitempty"`
@@ -214,6 +215,7 @@ type queries struct {
 	GetPublishedArticleTranslations  *sqlx.Stmt `query:"get-published-article-translations"`
 	GetPublishedCollectionLocales    *sqlx.Stmt `query:"get-published-collection-locales"`
 	GetPublishedArticles             *sqlx.Stmt `query:"get-published-articles"`
+	GetQuickSendArticles             *sqlx.Stmt `query:"get-quick-send-articles"`
 	GetPublishedArticlesByCollection *sqlx.Stmt `query:"get-published-articles-by-collection"`
 	SearchPublishedArticles          *sqlx.Stmt `query:"search-published-articles"`
 	IncrementArticleViewCount        *sqlx.Stmt `query:"increment-article-view-count"`
@@ -727,7 +729,7 @@ func (m *Manager) CreateArticle(collectionID int, req ArticleRequest) (models.Ar
 	req.Slug = slug
 	req.Content = articleSanitizer.Sanitize(req.Content)
 	req.Excerpt = strings.TrimSpace(req.Excerpt)
-	if err := tx.Stmtx(m.q.InsertArticle).Get(&article, collectionID, req.AuthorID, req.CreatedBy, req.Slug, req.Locale, req.Title, req.Content, req.Excerpt, req.MetaTitle, req.MetaDescription, req.MetaImageURL, req.SortOrder, req.Status, req.AIEnabled, translationGroupID); err != nil {
+	if err := tx.Stmtx(m.q.InsertArticle).Get(&article, collectionID, req.AuthorID, req.CreatedBy, req.Slug, req.Locale, req.Title, req.Content, req.Excerpt, req.MetaTitle, req.MetaDescription, req.MetaImageURL, req.SortOrder, req.Status, req.AIEnabled, translationGroupID, req.ShowInQuickSend); err != nil {
 		if dbutil.IsUniqueViolationError(err) {
 			return article, envelope.NewError(envelope.ConflictError, m.i18n.T("globals.messages.errorAlreadyExists"), nil)
 		}
@@ -792,7 +794,7 @@ func (m *Manager) UpdateArticle(id int, req ArticleRequest) (models.Article, err
 	if slugTaken {
 		return article, envelope.NewError(envelope.ConflictError, m.i18n.T("globals.messages.errorAlreadyExists"), nil)
 	}
-	if err := tx.Stmtx(m.q.UpdateArticle).Get(&article, id, req.Slug, req.Locale, req.Title, req.Content, req.SortOrder, req.Status, req.AIEnabled, req.CollectionID, req.Excerpt, req.MetaTitle, req.MetaDescription, req.MetaImageURL, req.AuthorID); err != nil {
+	if err := tx.Stmtx(m.q.UpdateArticle).Get(&article, id, req.Slug, req.Locale, req.Title, req.Content, req.SortOrder, req.Status, req.AIEnabled, req.CollectionID, req.Excerpt, req.MetaTitle, req.MetaDescription, req.MetaImageURL, req.AuthorID, req.ShowInQuickSend); err != nil {
 		if dbutil.IsUniqueViolationError(err) {
 			return article, envelope.NewError(envelope.ConflictError, m.i18n.T("globals.messages.errorAlreadyExists"), nil)
 		}
@@ -1065,6 +1067,16 @@ func (m *Manager) GetPopularArticles(helpCenterSlug, locale string, limit int) (
 	var articles = make([]models.Article, 0)
 	if err := m.q.GetPublishedArticles.Select(&articles, helpCenterSlug, locale, limit); err != nil {
 		m.lo.Error("error fetching popular articles", "error", err, "help_center_slug", helpCenterSlug)
+		return nil, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+	return articles, nil
+}
+
+// GetQuickSendArticles lists publicly readable articles marked for the quick send menu.
+func (m *Manager) GetQuickSendArticles(helpCenterID int) ([]models.QuickSendArticle, error) {
+	articles := []models.QuickSendArticle{}
+	if err := m.q.GetQuickSendArticles.Select(&articles, helpCenterID); err != nil {
+		m.lo.Error("error fetching quick send articles", "help_center_id", helpCenterID, "error", err)
 		return nil, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
 	return articles, nil

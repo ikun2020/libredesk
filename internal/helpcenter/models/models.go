@@ -163,6 +163,7 @@ type Article struct {
 	Status             string    `db:"status" json:"status"`
 	ViewCount          int       `db:"view_count" json:"view_count"`
 	AIEnabled          bool      `db:"ai_enabled" json:"ai_enabled"`
+	ShowInQuickSend    bool      `db:"show_in_quick_send" json:"show_in_quick_send"`
 	// EmbeddedFingerprint is internal AI-index state; mapped so RETURNING * scans in
 	// safe-mode transactions don't fail, but never exposed in API responses.
 	EmbeddedFingerprint string `db:"embedded_fingerprint" json:"-"`
@@ -178,6 +179,14 @@ type ArticleTranslation struct {
 	Slug         string `db:"slug" json:"slug"`
 	Title        string `db:"title" json:"title"`
 	Status       string `db:"status" json:"status"`
+}
+
+type QuickSendArticle struct {
+	ID     int    `db:"id" json:"id"`
+	Title  string `db:"title" json:"title"`
+	Locale string `db:"locale" json:"locale"`
+	Slug   string `db:"slug" json:"slug"`
+	Href   string `db:"-" json:"href"`
 }
 
 type LinkableArticle struct {

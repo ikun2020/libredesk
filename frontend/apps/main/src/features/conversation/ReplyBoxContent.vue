@@ -30,6 +30,7 @@
         <QuickReplyMenu
           v-if="canSendReply && messageType === 'reply'"
           :key="conversationStore.current?.uuid"
+          :live-chat-uuid="liveChatUuid"
           :disabled="isDraftLoading || isSending || isGenerating"
           :fit-viewport="isDuoPwa && !isFullscreen"
           @insert="insertEditorContent"
@@ -412,6 +413,9 @@ const emit = defineEmits([
 ])
 
 const conversationStore = useConversationStore()
+const liveChatUuid = computed(() =>
+  conversationStore.current?.inbox_channel === 'livechat' ? conversationStore.current.uuid : undefined
+)
 const isWhatsAppReply = computed(
   () =>
     conversationStore.current?.inbox_channel === WHATSAPP_CHANNEL &&

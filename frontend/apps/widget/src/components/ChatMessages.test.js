@@ -5,8 +5,58 @@ import { createPinia } from 'pinia'
 import { createI18n } from 'vue-i18n'
 import api, * as widgetApi from '@widget/api/index.js'
 import { useChatStore } from '@widget/store/chat.js'
+import { useHelpStore } from '@widget/store/help.js'
 import { useWidgetStore } from '@widget/store/widget.js'
 import ChatMessages from './ChatMessages.vue'
+
+it('opens only plain clicks on an agent link to the configured help center in the widget', () => {
+  const pinia = createPinia()
+  const chat = useChatStore(pinia)
+  const help = useHelpStore(pinia)
+  useWidgetStore(pinia).updateConfig({ notice_banner: { enabled: false } })
+  const base = 'https://desk.example/hc/support'
+  const href = `${base}/zh-CN/articles/download`
+  help.data = { url: base }
+  chat.setCurrentConversation({ uuid: 'conversation' })
+  const message = {
+    content_type: 'html', created_at: '2026-11-17T10:00:00Z',
+    content: `<a href="${href}">下载客户端</a><a href="${base}-other/en/articles/download">Other</a>`
+  }
+  chat.replaceMessages([
+    { ...message, id: 1, uuid: 'agent-link', author: { type: 'agent' } },
+    { ...message, id: 2, uuid: 'visitor-link', author: { type: 'contact' } }
+  ])
+  const onOpenHelpArticle = vi.fn()
+  const app = createApp(ChatMessages, { onOpenHelpArticle })
+  app.use(pinia)
+  app.use(createI18n({ legacy: false, locale: 'en', missingWarn: false }))
+  const host = document.createElement('div')
+  app.mount(host)
+  const [article, other, visitor] = host.querySelectorAll('a')
+  const click = (link, modifiers) => {
+    const event = new MouseEvent('click', { bubbles: true, cancelable: true, ...modifiers })
+    let handled
+    host.addEventListener('click', () => {
+      handled = event.defaultPrevented
+      event.preventDefault()
+    }, { once: true })
+    link.dispatchEvent(event)
+    return handled
+  }
+  try {
+    expect(click(article)).toBe(true)
+    expect(click(article, { ctrlKey: true })).toBe(false)
+    expect(click(other)).toBe(false)
+    expect(click(visitor)).toBe(false)
+    help.data = null
+    expect(click(article)).toBe(false)
+    expect(onOpenHelpArticle).toHaveBeenCalledExactlyOnceWith({
+      locale: 'zh-CN', slug: 'download', title: '下载客户端', baseUrl: base
+    }, article)
+  } finally {
+    app.unmount()
+  }
+})
 
 it('prepares the empty viewer only when an open conversation contains an image', async () => {
   const pinia = createPinia()

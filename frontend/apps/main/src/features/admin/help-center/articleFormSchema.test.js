@@ -99,6 +99,11 @@ describe('Help Center Article Form Schema', () => {
     expect(schema.parse(validForm).status).toBe('draft')
   })
 
+  test('preserves the quick-send switch and defaults it to off', () => {
+    expect(schema.parse(validForm).show_in_quick_send).toBe(false)
+    expect(schema.parse({ ...validForm, show_in_quick_send: true }).show_in_quick_send).toBe(true)
+  })
+
   test('sort_order defaults to 0', () => {
     expect(schema.parse(validForm).sort_order).toBe(0)
   })

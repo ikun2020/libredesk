@@ -12,7 +12,24 @@ import ChatView from './ChatView.vue'
 
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key) => key }) }))
 vi.mock('@widget/components/MessageInput.vue', () => ({ default: { render: () => h('textarea') } }))
-vi.mock('@widget/components/ChatMessages.vue', () => ({ default: { render: () => h('section') } }))
+vi.mock('@widget/components/ChatMessages.vue', () => ({
+  default: {
+    emits: ['open-help-article'],
+    render() {
+      return h('section', [
+        h('a', {
+          href: 'https://help.example/zh-CN/articles/download',
+          onClick: (event) => {
+            event.preventDefault()
+            this.$emit('open-help-article', {
+              slug: 'download', locale: 'zh-CN', title: 'Download', baseUrl: 'https://help.example'
+            }, event.currentTarget)
+          }
+        }, 'Download')
+      ])
+    }
+  }
+}))
 vi.mock('@widget/components/ChatHeader.vue', () => ({ default: {
   emits: ['goBack', 'error'],
   render() { return h('button', { 'aria-label': 'Back', onClick: () => this.$emit('goBack') }) }
@@ -49,6 +66,32 @@ afterEach(() => {
   app.unmount()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+})
+
+test('reads the shared article in the conversation and returns to the same composer', async () => {
+  const getArticle = vi.spyOn(api, 'getHelpArticle').mockResolvedValue({
+    data: { data: { slug: 'download', locale: 'zh-CN', title: '下载客户端' } }
+  })
+  chat.setCurrentConversation({ uuid: 'first' })
+  widget.navigateToChat()
+  await nextTick()
+  const composer = host.querySelector('textarea')
+  composer.value = 'Unsent reply'
+  host.querySelector('section a').click()
+  await vi.waitFor(() => {
+    expect(host.querySelector('iframe')?.getAttribute('src')).toBe(
+      'https://help.example/zh-CN/articles/download?embed=1'
+    )
+  })
+  expect(getArticle).toHaveBeenCalledExactlyOnceWith('download', 'zh-CN')
+  expect(composer.closest('.invisible')).toBeTruthy()
+  host.querySelector('[aria-label="globals.messages.goBack"]').click()
+  await nextTick()
+  expect(host.querySelector('iframe')).toBeNull()
+  expect(host.querySelector('textarea')).toBe(composer)
+  expect(composer.closest('.invisible')).toBeNull()
+  expect(composer.value).toBe('Unsent reply')
+  expect(chat.currentConversation.uuid).toBe('first')
 })
 
 test.each([false, true])('opening history only allows typing after its retry succeeds (pre-chat form %s)', async enabled => {

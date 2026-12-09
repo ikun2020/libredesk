@@ -223,6 +223,17 @@
                     <FormMessage />
                   </FormItem>
                 </FormField>
+
+                <FormField v-slot="{ componentField, handleChange }" name="show_in_quick_send">
+                  <FormItem>
+                    <SwitchField
+                      :title="t('helpCenter.showInQuickSend')"
+                      :description="t('helpCenter.showInQuickSendHint')"
+                      :checked="componentField.modelValue"
+                      @update:checked="handleChange"
+                    />
+                  </FormItem>
+                </FormField>
               </div>
 
               <div class="space-y-3">
@@ -678,6 +689,7 @@ const toFormValues = () => {
     title: article?.title || '',
     content: article?.content || '',
     status: article?.status || 'draft',
+    show_in_quick_send: article?.show_in_quick_send ?? false,
     collection_id: String(article?.collection_id || props.collectionId || ''),
     sort_order: article?.sort_order || 0,
     ai_enabled: article?.ai_enabled || false,
@@ -875,8 +887,11 @@ const selectTranslationLocale = (locale) => {
 }
 
 const onSubmit = form.handleSubmit(async (values) => {
+  const quickSendChanged =
+    values.show_in_quick_send !== form.meta.value.initialValues?.show_in_quick_send
   props.submitForm({
     ...values,
+    show_in_quick_send: quickSendChanged ? values.show_in_quick_send : undefined,
     content: highlightCodeBlocks(values.content),
     author_id: values.author_id ? Number(values.author_id) : null,
     translation_of_id: props.translationSource?.id || undefined
