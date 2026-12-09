@@ -9,52 +9,67 @@ import { useHelpStore } from '@widget/store/help.js'
 import { useWidgetStore } from '@widget/store/widget.js'
 import ChatMessages from './ChatMessages.vue'
 
-it('opens only plain clicks on an agent link to the configured help center in the widget', () => {
+it('opens help articles inside the widget even if the parent App intercepts anchors in capture', async () => {
   const pinia = createPinia()
   const chat = useChatStore(pinia)
   const help = useHelpStore(pinia)
   useWidgetStore(pinia).updateConfig({ notice_banner: { enabled: false } })
-  const base = 'https://desk.example/hc/support'
+  const base = 'https://help.example'
   const href = `${base}/zh-CN/articles/download`
-  help.data = { url: base }
+  const oldHref = `${window.location.origin}/hc/support/en/articles/reconnect`
+  const external = 'https://other.example/zh-CN/articles/download'
+  const otherCenter = `${window.location.origin}/hc/other/en/articles/reconnect`
   chat.setCurrentConversation({ uuid: 'conversation' })
   const message = {
     content_type: 'html', created_at: '2026-11-17T10:00:00Z',
-    content: `<a href="${href}">下载客户端</a><a href="${base}-other/en/articles/download">Other</a>`
+    content: `<a href="${href}"><strong>下载客户端</strong></a><a href="${oldHref}">Reconnect</a>
+      <a href="${external}">External</a><a href="${otherCenter}">Other help center</a>`
   }
   chat.replaceMessages([
     { ...message, id: 1, uuid: 'agent-link', author: { type: 'agent' } },
-    { ...message, id: 2, uuid: 'visitor-link', author: { type: 'contact' } }
+    { ...message, id: 2, uuid: 'visitor-link', author: { type: 'contact' },
+      content: `<a href="${href}">Visitor link</a>` }
   ])
   const onOpenHelpArticle = vi.fn()
   const app = createApp(ChatMessages, { onOpenHelpArticle })
   app.use(pinia)
   app.use(createI18n({ legacy: false, locale: 'en', missingWarn: false }))
-  const host = document.createElement('div')
-  app.mount(host)
-  const [article, other, visitor] = host.querySelectorAll('a')
-  const click = (link, modifiers) => {
-    const event = new MouseEvent('click', { bubbles: true, cancelable: true, ...modifiers })
-    let handled
-    host.addEventListener('click', () => {
-      handled = event.defaultPrevented
-      event.preventDefault()
-    }, { once: true })
-    link.dispatchEvent(event)
-    return handled
+  const host = document.body.appendChild(document.createElement('div'))
+  const openInSystemBrowser = vi.fn()
+  const captureAnchorClick = (event) => {
+    const link = event.target.closest('a[href]')
+    if (!link) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    openInSystemBrowser(link.href)
   }
+  document.addEventListener('click', captureAnchorClick, true)
+  app.mount(host)
   try {
-    expect(click(article)).toBe(true)
-    expect(click(article, { ctrlKey: true })).toBe(false)
-    expect(click(other)).toBe(false)
-    expect(click(visitor)).toBe(false)
-    help.data = null
-    expect(click(article)).toBe(false)
-    expect(onOpenHelpArticle).toHaveBeenCalledExactlyOnceWith({
+    // The messages can mount before the help API responds.
+    help.data = { slug: 'support', url: base }
+    await nextTick()
+    const [article, oldArticle] = host.querySelectorAll('.widget-help-article')
+    const [outside, different, visitor] = host.querySelectorAll('a[href]')
+    article.querySelector('strong').click()
+    oldArticle.click()
+    expect(onOpenHelpArticle).toHaveBeenNthCalledWith(1, {
       locale: 'zh-CN', slug: 'download', title: '下载客户端', baseUrl: base
     }, article)
+    expect(onOpenHelpArticle).toHaveBeenNthCalledWith(2, {
+      locale: 'en', slug: 'reconnect', title: 'Reconnect', baseUrl: base
+    }, oldArticle)
+    expect(openInSystemBrowser).not.toHaveBeenCalled()
+
+    outside.click()
+    different.click()
+    visitor.click()
+    expect(openInSystemBrowser.mock.calls).toEqual([[external], [otherCenter], [href]])
+    expect(onOpenHelpArticle).toHaveBeenCalledTimes(2)
   } finally {
+    document.removeEventListener('click', captureAnchorClick, true)
     app.unmount()
+    host.remove()
   }
 })
 

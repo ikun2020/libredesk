@@ -89,7 +89,8 @@
                 :key="message.edited_at || message.uuid"
                 :html="message.content"
                 :attachments="message.attachments"
-                @click="openHelpArticle($event, message)"
+                :help-center="message.author.type === 'agent' ? helpStore.data : null"
+                @open-help-article="(article, button) => emit('open-help-article', article, button)"
               />
               <div
                 v-if="containsQuoteMarkers(message.content)"
@@ -247,37 +248,6 @@ const widgetStore = useWidgetStore()
 const chatStore = useChatStore()
 const helpStore = useHelpStore()
 const userStore = useUserStore()
-
-function openHelpArticle(event, message) {
-  if (
-    message.author.type !== 'agent' ||
-    event.defaultPrevented || event.button !== 0 ||
-    event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
-  ) return
-
-  const link = event.target.closest?.('a[href]')
-  const baseUrl = helpStore.data?.url
-  if (!link || !baseUrl) return
-
-  let article
-  try {
-    const target = new URL(link.href)
-    const base = new URL(baseUrl)
-    const prefix = base.pathname.replace(/\/$/, '') + '/'
-    if (target.origin !== base.origin || target.username || target.password ||
-        target.hash || target.search || !target.pathname.startsWith(prefix)) return
-    const parts = target.pathname.slice(prefix.length).split('/')
-    if (parts.length !== 3 || parts[1] !== 'articles') return
-    const locale = decodeURIComponent(parts[0])
-    const slug = decodeURIComponent(parts[2])
-    if (!/^[a-z0-9-]+$/i.test(locale) || !/^[a-z0-9_-]+$/.test(slug)) return
-    article = { locale, slug, title: link.textContent.trim(), baseUrl }
-  } catch {
-    return
-  }
-  event.preventDefault()
-  emit('open-help-article', article, link)
-}
 
 const imagePreviewCache = createImagePreviewCache()
 provide(imagePreviewCacheKey, imagePreviewCache)
