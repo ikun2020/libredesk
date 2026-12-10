@@ -1,7 +1,14 @@
 <template>
   <DropdownMenu :open="open" :modal="fitViewport ? false : undefined" @update:open="setOpen">
     <DropdownMenuTrigger as-child :disabled="disabled">
-      <Button type="button" variant="outline" size="sm" class="quick-reply-trigger shrink-0 max-md:min-h-11">
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        class="quick-reply-trigger shrink-0 max-md:min-h-11"
+        @pointerenter="prepareLists"
+        @focus="prepareLists"
+      >
         <span class="truncate">{{ t('replyBox.quickSend') }}</span>
         <ChevronDown class="size-4" aria-hidden="true" />
       </Button>
@@ -17,7 +24,7 @@
         {{ status }}
       </DropdownMenuLabel>
       <DropdownMenuItem
-        v-for="reply in replies"
+        v-for="reply in replies.items"
         :key="reply.id"
         :disabled="disabled || selecting"
         class="max-md:min-h-11"
@@ -25,11 +32,11 @@
       >
         <span class="truncate" :title="reply.name">{{ reply.name }}</span>
       </DropdownMenuItem>
-      <template v-if="articles.length">
-        <DropdownMenuSeparator v-if="replies.length" />
+      <template v-if="articles.items.length">
+        <DropdownMenuSeparator v-if="replies.items.length" />
         <DropdownMenuLabel>{{ t('replyBox.quickSendArticles') }}</DropdownMenuLabel>
         <DropdownMenuItem
-          v-for="article in articles"
+          v-for="article in articles.items"
           :key="article.id"
           :disabled="disabled || selecting"
           class="max-md:min-h-11"
@@ -39,12 +46,16 @@
           <span class="truncate" :title="article.title">{{ article.title }}</span>
         </DropdownMenuItem>
       </template>
+      <DropdownMenuItem v-if="replies.failed || articles.failed" @select.prevent="loadLists(true)">
+        {{ t('globals.terms.tryAgain') }}
+      </DropdownMenuItem>
     </DropdownMenuContent>
   </DropdownMenu>
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { useDocumentVisibility, useOnline } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { BookOpen, ChevronDown } from 'lucide-vue-next'
 import api from '@main/api'
@@ -66,43 +77,74 @@ const emit = defineEmits(['insert'])
 const { t } = useI18n()
 const emitter = useEmitter()
 const open = ref(false)
-const replies = ref([])
-const articles = ref([])
-const pendingLists = ref(0)
-const loadError = ref('')
+// Kept only in the current conversation's editor. Closing the menu can finish
+// warming it, while switching conversations or signing out discards its data.
+const newList = () => ({ items: [], freshUntil: 0, loading: false, failed: false })
+const replies = reactive(newList())
+const articles = ref(newList())
+const requests = new AbortController()
+const requestOptions = { signal: requests.signal, timeout: 6000 }
 const selecting = ref(false)
 let requestVersion = 0
 
 const status = computed(() => {
-  if (loadError.value) return loadError.value
-  if (pendingLists.value) return t('globals.terms.loading')
-  return replies.value.length || articles.value.length ? '' : t('replyBox.noQuickReplies')
+  if (replies.failed || articles.value.failed) return t('replyBox.quickSendLoadFailed')
+  if (replies.items.length || articles.value.items.length) return ''
+  if (replies.loading || articles.value.loading) return t('globals.terms.loading')
+  return t('replyBox.noQuickReplies')
 })
 
-const loadItems = async (request, items, version) => {
+const loadList = async (list, fetchItems, retry) => {
+  if (list.loading || list.freshUntil > Date.now() || (list.failed && !retry)) return
+  list.loading = true
+  list.failed = false
   try {
-    const response = await request
-    if (version === requestVersion) items.value = response.data?.data || []
+    const response = await fetchItems()
+    list.items = response.data?.data || []
+    list.freshUntil = Date.now() + 60_000
   } catch (error) {
-    if (version === requestVersion) loadError.value = handleHTTPError(error).message
+    if (requests.signal.aborted) return
+    if ([401, 403, 404].includes(error.response?.status)) list.items = []
+    list.failed = true
   } finally {
-    if (version === requestVersion) pendingLists.value--
+    list.loading = false
   }
 }
 
+const loadLists = (retry) => {
+  if (props.disabled) return
+  const replyParams = { view: 'replying', message_only: true, names_only: true }
+  loadList(replies, () => api.searchMacros(replyParams, requestOptions), retry)
+  if (props.liveChatUuid) {
+    loadList(articles.value, () => api.getQuickSendArticles(props.liveChatUuid, requestOptions), retry)
+  }
+}
+const visibility = useDocumentVisibility()
+const isOnline = useOnline()
+const canPrefetch = computed(() => !props.disabled && isOnline.value && visibility.value === 'visible')
+const prepareLists = () => {
+  if (canPrefetch.value) loadLists(false)
+}
+
+// The reply editor mounts after the conversation is shown. A short dwell avoids
+// fetching for conversations that the agent merely switches through.
+watch([canPrefetch, () => props.liveChatUuid], ([ready], _, onCleanup) => {
+  if (!ready) return
+  const timer = setTimeout(prepareLists, 500)
+  onCleanup(() => clearTimeout(timer))
+}, { immediate: true })
+
 const setOpen = (value) => {
-  const version = ++requestVersion
+  requestVersion++
   open.value = value
   selecting.value = false
-  if (!value) return
-
-  replies.value = []
-  articles.value = []
-  loadError.value = ''
-  pendingLists.value = props.liveChatUuid ? 2 : 1
-  loadItems(api.searchMacros({ view: 'replying', message_only: true }), replies, version)
-  if (props.liveChatUuid) loadItems(api.getQuickSendArticles(props.liveChatUuid), articles, version)
+  if (value) loadLists(true)
 }
+
+watch(() => props.liveChatUuid, () => {
+  articles.value = newList()
+  if (open.value) loadLists(true)
+})
 
 const selectArticle = (article) => {
   if (props.disabled || selecting.value) return
@@ -124,6 +166,7 @@ const selectReply = async (id) => {
     if (version !== requestVersion || props.disabled) return
     const reply = response.data.data
     if (!reply?.message_content || !reply.visible_when.includes('replying')) {
+      replies.freshUntil = 0
       setOpen(true)
       return
     }
@@ -140,5 +183,8 @@ const selectReply = async (id) => {
   }
 }
 
-onBeforeUnmount(() => requestVersion++)
+onBeforeUnmount(() => {
+  requestVersion++
+  requests.abort()
+})
 </script>

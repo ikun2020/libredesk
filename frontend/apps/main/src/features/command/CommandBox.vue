@@ -136,7 +136,6 @@ import MacroPicker from './MacroPicker.vue'
 import SnoozeDatePicker from './SnoozeDatePicker.vue'
 import { MACROS_COMMAND, useCommandPalette } from './useCommandPalette'
 import { useCommandRegistry, commandMatches } from './useCommandRegistry'
-import { useGlobalShortcuts } from './useGlobalShortcuts'
 import { SECTION_ORDER, SECTION_LABEL_KEYS, SECTION_LABEL_PLURAL } from './sections'
 import { useNavigationCommands } from './providers/useNavigationCommands'
 import { useCreateCommands } from './providers/useCreateCommands'
@@ -155,8 +154,6 @@ const showSnoozeDatePicker = ref(false)
 const highlightedValue = ref('')
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
 const KEY_LABELS = isMac ? { Ctrl: '⌘', Alt: '⌥' } : {}
-
-useGlobalShortcuts()
 
 const openSnoozeDatePicker = () => {
   showSnoozeDatePicker.value = true
@@ -232,7 +229,8 @@ watch(
     asyncResults.value = []
     loading.value = false
     if (isOpen && !isMacroMode.value) runAsyncSearch()
-  }
+  },
+  { immediate: true }
 )
 watch(
   () => searchTerm.value,

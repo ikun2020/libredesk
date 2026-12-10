@@ -8,8 +8,7 @@ import { useBulkActionPermissions } from '@main/composables/useBulkActionPermiss
 import { EMITTER_EVENTS } from '@main/constants/emitterEvents'
 import { permissions as perms } from '@main/constants/permissions'
 import { CONVERSATION_DEFAULT_STATUSES, MACRO_CONTEXT } from '@main/constants/conversation'
-import { MACROS_COMMAND, useCommandPalette } from './useCommandPalette'
-import { SNOOZE_COMMAND } from './providers/useConversationCommands'
+import { MACROS_COMMAND, SNOOZE_COMMAND, useCommandPalette } from './useCommandPalette'
 
 const isMod = (event) => event.ctrlKey || event.metaKey
 const onlyAlt = (event) => event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey

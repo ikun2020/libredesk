@@ -252,10 +252,11 @@ describe('clear message', () => {
 })
 
 describe('quick send', () => {
+  const quickSendTrigger = () => Array.from(host.querySelectorAll('button')).find(
+    (button) => button.textContent.trim() === 'replyBox.quickSend'
+  )
   const openQuickSend = () => {
-    const trigger = Array.from(host.querySelectorAll('button')).find(
-      (button) => button.textContent.trim() === 'replyBox.quickSend'
-    )
+    const trigger = quickSendTrigger()
     trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     return trigger
   }
@@ -278,7 +279,8 @@ describe('quick send', () => {
       expect(document.querySelector('[role="menuitem"]')?.textContent.trim()).toBe('Payment follow-up')
       expect(document.querySelector('[role="menu"]')?.dataset.side).toBe('top')
     })
-    expect(searchMacros).toHaveBeenCalledWith({ view: 'replying', message_only: true })
+    expect(searchMacros).toHaveBeenCalledWith({ view: 'replying', message_only: true, names_only: true },
+      expect.objectContaining({ timeout: 6000 }))
     document.querySelector('[role="menuitem"]').click()
 
     await vi.waitFor(() => {
@@ -315,7 +317,7 @@ describe('quick send', () => {
     const articleItem = () => Array.from(document.querySelectorAll('[role="menuitem"]'))
       .find((item) => item.textContent.trim() === '安装 <Windows> 客户端')
     await vi.waitFor(() => expect(articleItem()).toBeDefined())
-    expect(getQuickSendArticles).toHaveBeenCalledWith('conversation-1')
+    expect(getQuickSendArticles).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ timeout: 6000 }))
     articleItem().click()
     await settle()
 
@@ -343,6 +345,110 @@ describe('quick send', () => {
     failArticles(new Error('unavailable'))
     await settle()
     expect(document.querySelector('[role="menuitem"]')?.textContent.trim()).toBe('Payment follow-up')
+    expect(document.querySelector('[role="menu"]').textContent).toContain('replyBox.quickSendLoadFailed')
+    getQuickSendArticles.mockResolvedValue({ data: { data: [{ id: 4, title: 'Recovered article' }] } })
+    const retry = Array.from(document.querySelectorAll('[role="menuitem"]')).find(
+      (item) => item.textContent.trim() === 'globals.terms.tryAgain'
+    )
+    retry.click()
+    await vi.waitFor(() => expect(document.querySelector('[role="menu"]').textContent).toContain('Recovered article'))
+    expect(searchMacros).toHaveBeenCalledTimes(1)
+    expect(getQuickSendArticles).toHaveBeenCalledTimes(2)
+  })
+
+  it('shares hover and open requests and reopens from the current conversation’s memory', async () => {
+    let finish
+    getQuickSendArticles.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    await mount()
+    expect(searchMacros).not.toHaveBeenCalled()
+    quickSendTrigger().dispatchEvent(new Event('pointerenter'))
+    openQuickSend()
+    expect(searchMacros).toHaveBeenCalledTimes(1)
+    expect(getQuickSendArticles).toHaveBeenCalledTimes(1)
+    finish({ data: { data: [{ id: 1, title: 'Original article', href: 'https://example.test/article' }] } })
+    const article = () => Array.from(document.querySelectorAll('[role="menuitem"]')).find(
+      (item) => item.textContent.trim() === 'Original article'
+    )
+    await vi.waitFor(() => expect(article()).toBeDefined())
+    article().click()
+    await vi.waitFor(() => expect(quickSendTrigger().getAttribute('aria-expanded')).toBe('false'))
+    openQuickSend()
+    await vi.waitFor(() => expect(article()).toBeDefined())
+    expect(searchMacros).toHaveBeenCalledTimes(1)
+    expect(getQuickSendArticles).toHaveBeenCalledTimes(1)
+  })
+
+  it('prepares a visible touch editor after a short dwell so its first tap uses ready options', async () => {
+    vi.useFakeTimers()
+    try {
+      await mount({ touch: true, isDraftLoading: true })
+      await vi.advanceTimersByTimeAsync(600)
+      expect(searchMacros).not.toHaveBeenCalled()
+      props.isDraftLoading = false
+      await settle()
+      await vi.advanceTimersByTimeAsync(499)
+      expect(searchMacros).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(searchMacros).toHaveBeenCalledTimes(1)
+      expect(getQuickSendArticles).toHaveBeenCalledTimes(1)
+      openQuickSend()
+      await settle()
+      expect(document.querySelector('[role="menuitem"]')?.textContent).toContain('Payment follow-up')
+      expect(document.querySelector('[role="menu"]').textContent).not.toContain('globals.terms.loading')
+      expect(searchMacros).toHaveBeenCalledTimes(1)
+      expect(getQuickSendArticles).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('defers automatic warmup while hidden or offline and cancels it when leaving the conversation', async () => {
+    vi.useFakeTimers()
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true)
+    try {
+      await mount({ touch: true })
+      await vi.advanceTimersByTimeAsync(300)
+      visibility.mockReturnValue('hidden')
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(600)
+      expect(searchMacros).not.toHaveBeenCalled()
+      online.mockReturnValue(false)
+      window.dispatchEvent(new Event('offline'))
+      visibility.mockReturnValue('visible')
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(600)
+      expect(searchMacros).not.toHaveBeenCalled()
+      online.mockReturnValue(true)
+      window.dispatchEvent(new Event('online'))
+      await vi.advanceTimersByTimeAsync(300)
+      conversationStore.current.uuid = 'conversation-2'
+      await settle()
+      await vi.advanceTimersByTimeAsync(499)
+      expect(searchMacros).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(getQuickSendArticles.mock.calls.map(([uuid]) => uuid)).toEqual(['conversation-2'])
+    } finally {
+      visibility.mockRestore()
+      online.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels warmup on conversation change and never displays the previous conversation’s articles', async () => {
+    let completeOld
+    getQuickSendArticles.mockImplementationOnce(() => new Promise(resolve => { completeOld = resolve }))
+    await mount()
+    quickSendTrigger().dispatchEvent(new Event('pointerenter'))
+    const oldRequest = getQuickSendArticles.mock.calls[0][1]
+    conversationStore.current.uuid = 'conversation-2'
+    await settle()
+    expect(oldRequest.signal.aborted).toBe(true)
+    openQuickSend()
+    completeOld({ data: { data: [{ id: 99, title: 'Wrong conversation' }] } })
+    await vi.waitFor(() => expect(document.querySelector('[role="menuitem"]')?.textContent).toContain('Payment follow-up'))
+    expect(document.querySelector('[role="menu"]').textContent).not.toContain('Wrong conversation')
+    expect(getQuickSendArticles.mock.calls[1][0]).toBe('conversation-2')
   })
 
   it('discards a quick reply that finishes loading after changing conversations', async () => {

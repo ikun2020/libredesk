@@ -2,6 +2,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 import { useAppSettingsStore } from '@main/stores/appSettings'
 import { getI18n } from '@main/i18n'
 import { abortRouteScope } from '@main/api'
+import { discardInitialInbox } from '@main/api/inbox-list'
 import { loadConversationDetail } from './conversation-detail'
 
 const routes = [
@@ -732,6 +733,7 @@ router.beforeEach((to, from, next) => {
   // Cancel in-flight requests.
   if (to.fullPath !== from.fullPath) {
     abortRouteScope()
+    if (from.matched.length) discardInitialInbox()
   }
   updatePageTitle(to)
   next()

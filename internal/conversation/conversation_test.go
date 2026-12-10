@@ -135,15 +135,36 @@ func TestCanReadConversationUsesCurrentAssignment(t *testing.T) {
 	if allowed, err := m.CanReadConversation(uuid, user); err != nil || !allowed {
 		t.Fatalf("assignee denied: allowed=%v err=%v", allowed, err)
 	}
+	assertQuickSend := func(wantID int, wantErr string) {
+		t.Helper()
+		id, err := m.QuickSendHelpCenterID(uuid, user)
+		var e envelope.Error
+		if id != wantID || (wantErr == "" && err != nil) ||
+			(wantErr != "" && (!errors.As(err, &e) || e.ErrorType != wantErr)) {
+			t.Fatalf("quick send center = %d, error %v, want %d %s", id, err, wantID, wantErr)
+		}
+	}
+	assertQuickSend(0, "")
+	db.MustExec(`UPDATE inboxes SET config = '{"help":{"help_center_id":42}}' WHERE id = $1`, inboxID)
+	assertQuickSend(42, "")
+	db.MustExec("UPDATE inboxes SET enabled = false WHERE id = $1", inboxID)
+	assertQuickSend(0, "")
+	db.MustExec("UPDATE inboxes SET enabled = true, channel = 'email' WHERE id = $1", inboxID)
+	assertQuickSend(0, "")
+	db.MustExec("UPDATE inboxes SET channel = 'livechat', deleted_at = NOW() WHERE id = $1", inboxID)
+	assertQuickSend(0, envelope.InputError)
+	db.MustExec("UPDATE inboxes SET deleted_at = NULL WHERE id = $1", inboxID)
 	if _, err := db.Exec(`UPDATE conversations SET assigned_user_id = NULL WHERE uuid = $1`, uuid); err != nil {
 		t.Fatal(err)
 	}
+	assertQuickSend(0, envelope.PermissionError)
 	if allowed, err := m.CanReadConversation(uuid, user); err != nil || allowed {
 		t.Fatalf("former assignee should be denied: allowed=%v err=%v", allowed, err)
 	}
 	if _, err := db.Exec(`DELETE FROM conversations WHERE uuid = $1`, uuid); err != nil {
 		t.Fatal(err)
 	}
+	assertQuickSend(0, envelope.NotFoundError)
 	var notFound envelope.Error
 	if allowed, err := m.CanReadConversation(uuid, user); allowed || !errors.As(err, &notFound) || notFound.ErrorType != envelope.NotFoundError {
 		t.Fatalf("missing conversation should return not found: allowed=%v err=%v", allowed, err)

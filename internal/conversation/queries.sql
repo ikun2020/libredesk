@@ -603,6 +603,15 @@ SELECT assigned_user_id, assigned_team_id
 FROM conversations
 WHERE uuid = NULLIF($1, '')::uuid;
 
+-- name: get-quick-send-inbox
+SELECT c.assigned_user_id, c.assigned_team_id,
+       i.channel = 'livechat' AND i.deleted_at IS NOT NULL AS deleted_chat_inbox,
+       CASE WHEN i.channel = 'livechat' AND i.enabled AND i.deleted_at IS NULL
+            THEN i.config #> '{help,help_center_id}' END AS help_center_id
+FROM conversations c
+JOIN inboxes i ON i.id = c.inbox_id
+WHERE c.uuid = NULLIF($1, '')::uuid;
+
 -- name: update-conversation-assigned-user
 -- $3 protects automatic AI assignments, $4 marks an explicit assignment back to AI.
 -- $5 protects an active conversation when an agent manually takes over from AI.

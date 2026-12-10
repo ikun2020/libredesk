@@ -20,9 +20,9 @@ import { useUsersStore } from '@/stores/users'
 import { useNotificationStore } from '@/stores/notification'
 import { delayedLoading } from '@/utils/delayed-loading'
 import api from '@main/api'
+import { CONV_LIST_PAGE_SIZE, sortFieldMap, inboxStatusFilter, listRequestParams, requestInboxList } from '@main/api/inbox-list'
 
 export const useConversationStore = defineStore('conversation', () => {
-  const CONV_LIST_PAGE_SIZE = 25
   const MESSAGE_LIST_PAGE_SIZE = 30
   const OUTGOING_STATUS_CHECK_DELAYS = [1000, 4000, 10000]
   const priorities = ref([])
@@ -168,45 +168,6 @@ export const useConversationStore = defineStore('conversation', () => {
     return selectedUUIDs.value.has(uuid)
   }
 
-  // TODO: Move to constants.
-  const sortFieldMap = {
-    oldest: {
-      model: 'conversations',
-      field: 'last_message_at',
-      order: 'asc'
-    },
-    newest: {
-      model: 'conversations',
-      field: 'last_message_at',
-      order: 'desc'
-    },
-    started_first: {
-      model: 'conversations',
-      field: 'created_at',
-      order: 'asc'
-    },
-    started_last: {
-      model: 'conversations',
-      field: 'created_at',
-      order: 'desc'
-    },
-    waiting_longest: {
-      model: 'conversations',
-      field: 'waiting_since',
-      order: 'asc'
-    },
-    next_sla_target: {
-      model: 'conversations',
-      field: 'next_sla_deadline_at',
-      order: 'asc'
-    },
-    priority_first: {
-      model: 'conversations',
-      field: 'priority_id',
-      order: 'desc'
-    }
-  }
-
   const sortFieldI18nKeys = {
     oldest: 'conversation.sort.oldestActivity',
     newest: 'conversation.sort.newestActivity',
@@ -219,7 +180,7 @@ export const useConversationStore = defineStore('conversation', () => {
 
   const persistedListStatus = useStorage('conversationListStatus', CONVERSATION_DEFAULT_STATUSES.OPEN)
   const persistedListSortField = useStorage('conversationListSortField', 'newest')
-  if (!sortFieldMap[persistedListSortField.value]) {
+  if (!Object.hasOwn(sortFieldMap, persistedListSortField.value)) {
     persistedListSortField.value = 'newest'
   }
 
@@ -278,6 +239,7 @@ export const useConversationStore = defineStore('conversation', () => {
     }
   }
   let activeListLoad = null
+  let initialListRetry = null
   let activeConversationLoad = null
   let activeMessageLoad = null
   const emitter = useEmitter()
@@ -682,9 +644,13 @@ export const useConversationStore = defineStore('conversation', () => {
     }
   }
 
+  function isInboxVisible () {
+    return !document.hidden && /^(?:(?:team|view)-)?inbox(?:-conversation)?$/.test(String(router.currentRoute.value.name))
+  }
+
   function refreshInboxAfterResume () {
-    const { name, params } = router.currentRoute.value
-    if (document.hidden || !/^(?:(?:team|view)-)?inbox(?:-conversation)?$/.test(String(name))) return
+    if (!isInboxVisible()) return
+    const { params } = router.currentRoute.value
     if (!conversations.fetching) fetchFirstPageConversations()
     if (params.uuid) refreshOpenMessages(params.uuid)
   }
@@ -769,6 +735,8 @@ export const useConversationStore = defineStore('conversation', () => {
   }
 
   function cancelListLoad () {
+    clearTimeout(initialListRetry)
+    initialListRetry = null
     if (!activeListLoad) return
     activeListLoad.controller.abort()
     activeListLoad.guard?.cancel()
@@ -786,12 +754,7 @@ export const useConversationStore = defineStore('conversation', () => {
     conversations.viewID = viewID
     if (conversations.status) {
       filters = filters.filter(f => f.model !== 'conversation_statuses')
-      filters.push({
-        model: 'conversation_statuses',
-        field: 'name',
-        operator: 'equals',
-        value: conversations.status
-      })
+      filters.push(inboxStatusFilter(conversations.status))
     }
     conversations.listFilters = filters
     // A conversation route change can leave the inbox list itself unchanged.
@@ -814,6 +777,16 @@ export const useConversationStore = defineStore('conversation', () => {
       if (conversations.data.length === 0) {
         conversations.errorMessage = handleHTTPError(error).message
         conversations.total = 0
+        const transient = ['ERR_NETWORK', 'ECONNABORTED', 'ETIMEDOUT'].includes(error.code) ||
+          [502, 503, 504].includes(error.response?.status)
+        if (transient && !conversations.initialized && navigator.onLine !== false) {
+          // The regular inbox poll is two minutes apart. Retry a failed cold read once.
+          initialListRetry = setTimeout(() => {
+            if (isInboxVisible() && navigator.onLine !== false) {
+              void fetchFirstPageConversations()
+            }
+          }, 1500)
+        }
       }
     } finally {
       if (activeListLoad === load) {
@@ -827,22 +800,17 @@ export const useConversationStore = defineStore('conversation', () => {
   }
 
   function makeConversationListRequest (listType, teamID, viewID, filters, page, signal) {
-    const sort = sortFieldMap[conversations.sortField]
-    const params = { page, page_size: CONV_LIST_PAGE_SIZE, order_by: `${sort.model}.${sort.field}`, order: sort.order }
-    if (listType !== CONVERSATION_LIST_TYPE.VIEW) params.filters = filters.length > 0 ? JSON.stringify(filters) : []
+    const params = listRequestParams(conversations.sortField, page, listType === CONVERSATION_LIST_TYPE.VIEW ? null : filters)
     switch (listType) {
-      case CONVERSATION_LIST_TYPE.ASSIGNED:
-        return api.getAssignedConversations(params, signal)
-      case CONVERSATION_LIST_TYPE.UNASSIGNED:
-        return api.getUnassignedConversations(params, signal)
-      case CONVERSATION_LIST_TYPE.ALL:
-        return api.getAllConversations(params, signal)
       case CONVERSATION_LIST_TYPE.TEAM_UNASSIGNED:
         return api.getTeamUnassignedConversations(teamID, params, signal)
       case CONVERSATION_LIST_TYPE.VIEW:
         return api.getViewConversations(viewID, params, signal)
+      case CONVERSATION_LIST_TYPE.ASSIGNED:
+      case CONVERSATION_LIST_TYPE.UNASSIGNED:
+      case CONVERSATION_LIST_TYPE.ALL:
       case CONVERSATION_LIST_TYPE.MENTIONED:
-        return api.getMentionedConversations(params, signal)
+        return requestInboxList(listType, params, signal)
       default:
         throw new Error('Invalid conversation list type: ' + listType)
     }

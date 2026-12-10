@@ -352,6 +352,7 @@ type queries struct {
 	// Conversation queries.
 	GetConversationUUID                 *sqlx.Stmt `query:"get-conversation-uuid"`
 	GetConversationInboxContact         *sqlx.Stmt `query:"get-conversation-inbox-contact"`
+	GetQuickSendInbox                   *sqlx.Stmt `query:"get-quick-send-inbox"`
 	GetConversationAssignment           *sqlx.Stmt `query:"get-conversation-assignment"`
 	GetConversation                     *sqlx.Stmt `query:"get-conversation"`
 	GetConversationListItem             *sqlx.Stmt `query:"get-conversation-list-item"`
@@ -544,6 +545,35 @@ func (c *Manager) CanReadConversation(uuid string, user umodels.User) (bool, err
 		return false, envelope.NewError(envelope.GeneralError, c.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
 	return authz.CanReadAssignment(user, assignedUserID, assignedTeamID), nil
+}
+
+// QuickSendHelpCenterID returns the configured help center after checking the conversation's current assignment.
+func (c *Manager) QuickSendHelpCenterID(uuid string, user umodels.User) (int, error) {
+	var assignedUser, assignedTeam null.Int
+	var deletedInbox bool
+	var rawID []byte
+	err := c.q.GetQuickSendInbox.QueryRow(uuid).Scan(&assignedUser, &assignedTeam, &deletedInbox, &rawID)
+	if err == sql.ErrNoRows {
+		return 0, envelope.NewError(envelope.NotFoundError, c.i18n.T("validation.notFoundConversation"), nil)
+	}
+	if err != nil {
+		c.lo.Error("error fetching quick send inbox", "error", err)
+		return 0, envelope.NewError(envelope.GeneralError, c.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+	if !authz.CanReadAssignment(user, assignedUser, assignedTeam) {
+		return 0, envelope.NewError(envelope.PermissionError, "Permission denied", nil)
+	}
+	if deletedInbox {
+		return 0, envelope.NewError(envelope.InputError, c.i18n.T("validation.notFoundInbox"), nil)
+	}
+	var id int
+	if len(rawID) > 0 {
+		if err := json.Unmarshal(rawID, &id); err != nil {
+			c.lo.Error("error reading quick send help center ID", "error", err)
+			return 0, envelope.NewError(envelope.GeneralError, c.i18n.T("globals.messages.somethingWentWrong"), nil)
+		}
+	}
+	return id, nil
 }
 
 // GetContactPreviousConversations retrieves previous conversations for a contact with a configurable limit.

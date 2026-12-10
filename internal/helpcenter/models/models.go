@@ -182,11 +182,13 @@ type ArticleTranslation struct {
 }
 
 type QuickSendArticle struct {
-	ID     int    `db:"id" json:"id"`
-	Title  string `db:"title" json:"title"`
-	Locale string `db:"locale" json:"locale"`
-	Slug   string `db:"slug" json:"slug"`
-	Href   string `db:"-" json:"href"`
+	ID             int    `db:"id" json:"id"`
+	Title          string `db:"title" json:"title"`
+	Locale         string `db:"locale" json:"locale"`
+	Slug           string `db:"slug" json:"slug"`
+	Href           string `db:"-" json:"href"`
+	HelpCenterSlug string `db:"help_center_slug" json:"-"`
+	CustomDomain   string `db:"custom_domain" json:"-"`
 }
 
 type LinkableArticle struct {

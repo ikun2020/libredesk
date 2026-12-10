@@ -7,6 +7,7 @@
     <p class="text-sm text-muted-foreground mt-1.5 max-w-[15rem] leading-relaxed">
       {{ message }}
     </p>
+    <slot />
   </div>
 </template>
 

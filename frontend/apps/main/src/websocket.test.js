@@ -114,6 +114,28 @@ describe('receiving messages after resuming the inbox', () => {
     expect(socket.close).not.toHaveBeenCalled()
   })
 
+  it('retries a stalled first handshake even if the window receives no focus events', () => {
+    const cold = new WebSocketClient()
+    try {
+      cold.connect()
+      const stalled = cold.socket
+      vi.advanceTimersByTime(11000)
+      expect(stalled.close).toHaveBeenCalledOnce()
+      expect(cold.socket).not.toBe(stalled)
+      const recovered = cold.socket
+      vi.advanceTimersByTime(11000)
+      expect(recovered.close).not.toHaveBeenCalled()
+      recovered.open()
+      stalled.dispatchEvent(new Event('close'))
+      vi.advanceTimersByTime(15000)
+      expect(cold.socket).toBe(recovered)
+      expect(recovered.close).not.toHaveBeenCalled()
+      expect(cold.convStore.refreshInboxAfterResume).toHaveBeenCalledOnce()
+    } finally {
+      cold.close()
+    }
+  })
+
   it('clears the probe and skips reconnect when manually closed', () => {
     const socket = client.socket
     client.probeOnResume()

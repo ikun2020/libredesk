@@ -130,7 +130,11 @@
         :title="t('conversation.couldNotFetch')"
         :message="conversationStore.conversations.errorMessage"
         :icon="MessageCircleWarning"
-      />
+      >
+        <Button variant="outline" size="sm" class="mt-3" @click="conversationStore.fetchFirstPageConversations()">
+          {{ t('globals.terms.tryAgain') }}
+        </Button>
+      </EmptyList>
 
       <div
         v-if="!hasErrored && !conversationStore.conversations.loading"
@@ -281,6 +285,7 @@ const showEmpty = computed(
   () =>
     !hasConversations.value &&
     !hasErrored.value &&
+    !conversationStore.conversations.fetching &&
     !conversationStore.conversations.loading &&
     conversationStore.conversations.initialized
 )

@@ -86,6 +86,18 @@ func handleSearchMacros(r *fastglue.Request) error {
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
+	if r.RequestCtx.QueryArgs().GetBool("names_only") {
+		// The Quick Send picker doesn't display actions or need their target lookups.
+		type option struct {
+			ID   int    `json:"id"`
+			Name string `json:"name"`
+		}
+		options := make([]option, len(macros))
+		for i, m := range macros {
+			options[i] = option{ID: m.ID, Name: m.Name}
+		}
+		return r.SendEnvelope(options)
+	}
 	for i, m := range macros {
 		if macros[i].Actions, err = decorateMacroActions(app, m.Actions); err != nil {
 			app.lo.Error("error decorating macro actions", "macro_id", m.ID, "error", err)

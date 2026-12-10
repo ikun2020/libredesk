@@ -91,6 +91,8 @@ export default defineConfig(({ mode, command }) => {
       chunkSizeWarningLimit: 600,
       rollupOptions: {
         output: {
+          // Coalesce tiny shared admin modules to reduce round trips on a cold inbox.
+          ...(!isWidget && { experimentalMinChunkSize: 16 * 1024 }),
           manualChunks: {
             'vue-vendor': ['vue', 'vue-router', 'pinia'],
             'radix': ['radix-vue', 'reka-ui'],

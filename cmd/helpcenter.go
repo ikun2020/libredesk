@@ -492,46 +492,24 @@ func handleGetQuickSendArticles(r *fastglue.Request) error {
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	conv, err := enforceConversationAccess(app, uuid, user)
+	centerID, err := app.conversation.QuickSendHelpCenterID(uuid, user)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	if conv.InboxChannel != livechat.ChannelLiveChat {
-		return r.SendEnvelope([]hcmodels.QuickSendArticle{})
-	}
-	inbox, err := app.inbox.GetDBRecord(conv.InboxID)
-	if err != nil {
-		return sendErrorEnvelope(r, err)
-	}
-	if !inbox.Enabled {
-		return r.SendEnvelope([]hcmodels.QuickSendArticle{})
-	}
-	var config livechat.Config
-	if err := json.Unmarshal(inbox.Config, &config); err != nil {
-		app.lo.Error("error parsing live chat config", "error", err)
-		return sendErrorEnvelope(r, envelope.NewError(envelope.GeneralError, app.i18n.T("globals.messages.somethingWentWrong"), nil))
-	}
-	if config.Help.HelpCenterID == 0 {
-		return r.SendEnvelope([]hcmodels.QuickSendArticle{})
-	}
-	hc, err := app.helpcenter.GetHelpCenterByID(config.Help.HelpCenterID)
-	if err != nil {
-		if envErr, ok := err.(envelope.Error); ok && envErr.ErrorType == envelope.NotFoundError {
-			return r.SendEnvelope([]hcmodels.QuickSendArticle{})
-		}
-		return sendErrorEnvelope(r, err)
-	}
-	if !hc.IsActive {
+	if centerID == 0 {
 		return r.SendEnvelope([]hcmodels.QuickSendArticle{})
 	}
 
-	articles, err := app.helpcenter.GetQuickSendArticles(hc.ID)
+	articles, err := app.helpcenter.GetQuickSendArticles(centerID)
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
-	baseURL := helpCenterBaseURL(app, hc)
-	for i, article := range articles {
-		articles[i].Href = baseURL + articlePath(hc, url.PathEscape(article.Locale), url.PathEscape(article.Slug))
+	if len(articles) > 0 {
+		center := hcmodels.HelpCenter{Slug: articles[0].HelpCenterSlug, CustomDomain: articles[0].CustomDomain}
+		baseURL := helpCenterBaseURL(app, center)
+		for i, article := range articles {
+			articles[i].Href = baseURL + articlePath(center, url.PathEscape(article.Locale), url.PathEscape(article.Slug))
+		}
 	}
 	return r.SendEnvelope(articles)
 }

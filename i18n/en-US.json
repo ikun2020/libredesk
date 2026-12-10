@@ -1712,6 +1712,7 @@
   "replyBox.noQuickReplies": "No quick replies available",
   "replyBox.quickSend": "Quick send",
   "replyBox.quickSendArticles": "Help center articles",
+  "replyBox.quickSendLoadFailed": "Couldn’t load all quick send options.",
   "replyBox.removeBCC": "Remove BCC",
   "replyBox.removeCC": "Remove CC",
   "replyBox.sendAndSetAs": "Send and set as",

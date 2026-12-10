@@ -247,6 +247,48 @@ describe('inbox list navigation', () => {
     expect(api.getAssignedConversations).toHaveBeenCalledTimes(2)
     expect(store.conversations.data.map(row => row.uuid)).toContain('new-conversation')
   })
+
+  it('retries a transient first-page failure once without waiting for the inbox poll', async () => {
+    vi.useFakeTimers()
+    const visible = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    try {
+      const store = useConversationStore()
+      const timeout = { code: 'ECONNABORTED', message: 'timeout' }
+      api.getAssignedConversations.mockRejectedValueOnce(timeout).mockRejectedValueOnce(timeout)
+      await store.fetchConversationsList(true, 'assigned')
+      expect(store.conversations.errorMessage).toBe('timeout')
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(api.getAssignedConversations).toHaveBeenCalledTimes(2)
+      expect(store.conversations.errorMessage).toBe('timeout')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(api.getAssignedConversations).toHaveBeenCalledTimes(2)
+      api.getAssignedConversations.mockResolvedValueOnce(list('recovered'))
+      await store.fetchFirstPageConversations()
+      expect(store.conversationsList[0].uuid).toBe('recovered')
+    } finally {
+      visible.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('discards a scheduled retry when the operator changes inbox and does not retry a permission error', async () => {
+    vi.useFakeTimers()
+    const visible = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    try {
+      const store = useConversationStore()
+      api.getAssignedConversations.mockRejectedValueOnce({ code: 'ERR_NETWORK', message: 'offline' })
+      await store.fetchConversationsList(true, 'assigned')
+      api.getAllConversations.mockRejectedValueOnce({ response: { status: 403 }, message: 'Forbidden' })
+      await store.fetchConversationsList(true, 'all')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(api.getAssignedConversations).toHaveBeenCalledOnce()
+      expect(api.getAllConversations).toHaveBeenCalledOnce()
+      expect(store.conversations.errorMessage).toBe('Forbidden')
+    } finally {
+      visible.mockRestore()
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('conversation contact display name', () => {

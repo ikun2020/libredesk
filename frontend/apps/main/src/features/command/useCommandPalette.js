@@ -2,6 +2,7 @@ import { ref } from 'vue'
 import { MACRO_CONTEXT } from '@main/constants/conversation'
 
 export const MACROS_COMMAND = 'macros'
+export const SNOOZE_COMMAND = 'conv.snooze'
 
 const open = ref(false)
 const parent = ref(null)

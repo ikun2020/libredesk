@@ -453,7 +453,7 @@ WITH RECURSIVE published_collections AS (
     JOIN published_collections p ON c.parent_id = p.id
     WHERE c.help_center_id = $1 AND c.is_published
 )
-SELECT a.id, a.title, a.locale, a.slug
+SELECT a.id, a.title, a.locale, a.slug, h.slug AS help_center_slug, h.custom_domain
 FROM help_articles a
 JOIN published_collections c ON c.id = a.collection_id AND c.locale = a.locale
 JOIN help_centers h ON h.id = $1

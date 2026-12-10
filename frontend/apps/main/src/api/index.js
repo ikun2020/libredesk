@@ -353,8 +353,8 @@ const recallLiveChatMessage = (cuuid, uuid) =>
   http.post(`/api/v1/conversations/${cuuid}/messages/${uuid}/recall`)
 const getConversationMessages = (uuid, params) =>
   http.get(`/api/v1/conversations/${uuid}/messages`, { params, abortOnRoute: true })
-const getQuickSendArticles = (uuid) =>
-  http.get(`/api/v1/conversations/${uuid}/quick-send-articles`, { abortOnRoute: true })
+const getQuickSendArticles = (uuid, options) =>
+  http.get(`/api/v1/conversations/${uuid}/quick-send-articles`, { abortOnRoute: true, ...options })
 const sendMessage = (uuid, data) =>
   http.post(`/api/v1/conversations/${uuid}/messages`, data, {
     headers: {
@@ -372,7 +372,7 @@ const getTranscriptTemplate = () =>
 const getContactPageVisits = (uuid) => http.get(`/api/v1/conversations/${uuid}/page-visits`, { abortOnRoute: true })
 const getMacrosCompact = (params) => http.get('/api/v1/macros/compact', { params })
 const updateMacroOrder = (ids) => http.put('/api/v1/macros/order', { ids })
-const searchMacros = (params) => http.get('/api/v1/macros/search', { params })
+const searchMacros = (params, options) => http.get('/api/v1/macros/search', { params, ...options })
 const getMacro = (id) => http.get(`/api/v1/macros/${id}`)
 const createMacro = (data) =>
   http.post('/api/v1/macros', data, {

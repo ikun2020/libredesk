@@ -69,7 +69,7 @@
   </div>
 
   <!-- Command box -->
-  <Command />
+  <Command v-if="commandRequested" />
 
   <!-- Create conversation dialog -->
   <CreateConversation
@@ -85,10 +85,11 @@
 </template>
 
 <script setup>
-import { defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import { defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useEventListener, useStorage } from '@vueuse/core'
 import { RouterView } from 'vue-router'
 import { useUserStore } from './stores/user'
+import { useAppSettingsStore } from './stores/appSettings'
 import { initWS } from './websocket.js'
 import { EMITTER_EVENTS } from './constants/emitterEvents.js'
 import { useEmitter } from './composables/useEmitter'
@@ -116,7 +117,8 @@ import AdminBanner from '@/components/banner/AdminBanner.vue'
 import ConnectionBanner from '@/components/banner/ConnectionBanner.vue'
 import { toast as sooner } from 'vue-sonner'
 import Sidebar from '@main/components/sidebar/Sidebar.vue'
-import Command from '@/features/command/CommandBox.vue'
+import { useCommandPalette } from '@/features/command/useCommandPalette'
+import { useGlobalShortcuts } from '@/features/command/useGlobalShortcuts'
 import { hasNewConversationDraft } from '@/features/conversation/useNewConversationDraft.js'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
@@ -141,6 +143,13 @@ import { usePushNotifications } from '@/composables/usePushNotifications'
 
 const CreateConversation = defineAsyncComponent(() => import('@/features/conversation/CreateConversation.vue'))
 const ViewForm = defineAsyncComponent(() => import('@/features/view/ViewForm.vue'))
+const Command = defineAsyncComponent(() => import('@/features/command/CommandBox.vue'))
+
+useGlobalShortcuts()
+const { open: paletteOpen } = useCommandPalette()
+const commandRequested = ref(paletteOpen.value)
+// Keep the palette mounted after its first use so its follow-up dialogs retain focus.
+watch(paletteOpen, open => { if (open) commandRequested.value = true })
 
 const route = useRoute()
 const emitter = useEmitter()
@@ -150,6 +159,7 @@ useVisualViewportHeight()
 // Remember last inbox path so navigating back from admin/contacts/reports restores it
 const lastInboxPath = useStorage('lastInboxPath', '')
 const userStore = useUserStore()
+const settingsStore = useAppSettingsStore()
 const conversationStore = useConversationStore()
 watch(
   () => route.path,
@@ -222,7 +232,7 @@ onMounted(() => {
   listenViewRefresh()
   emitter.on(EMITTER_EVENTS.OPEN_CREATE_CONVERSATION, openCreateConversation)
   emitter.on(EMITTER_EVENTS.OPEN_VIEW_FORM, createView)
-  initStores()
+  if (!Object.keys(settingsStore.settings).length) void settingsStore.fetchSettings('general')
 })
 
 const openCreateConversation = ({ contact = null } = {}) => {
@@ -232,32 +242,47 @@ const openCreateConversation = ({ contact = null } = {}) => {
   openCreateConversationDialog.value = true
 }
 
-// Initialize data stores
-const initStores = async () => {
-  if (!userStore.userID) {
-    await userStore.getCurrentUser()
+let profileRequest
+const loadProfile = () => {
+  if (!userStore.userID && !profileRequest && !document.hidden && navigator.onLine !== false) {
+    profileRequest = userStore.getCurrentUser().finally(() => { profileRequest = null })
   }
-  await Promise.allSettled([
-    viewStore.fetchViews(),
-    sharedViewStore.loadSharedViews(),
-    conversationStore.fetchStatuses(),
-    conversationStore.fetchPriorities(),
-    conversationStore.fetchAllDrafts(),
-    usersStore.fetchUsers(),
-    teamStore.fetchTeams(),
-    inboxStore.fetchInboxes(),
-    slaStore.fetchSlas(),
-    tagStore.fetchTags(),
-    customAttributeStore.fetchCustomAttributes(),
-    aiPromptStore.fetchPrompts(),
-    refreshPushSubscription()
-  ])
 }
+loadProfile()
+useEventListener(window, 'online', loadProfile)
+useEventListener(window, 'focus', loadProfile)
+useEventListener(document, 'visibilitychange', loadProfile)
 
 const refreshPushSubscription = async () => {
   const { data } = await api.getNotificationPreferences()
   await pushNotifications.refresh(data.data.vapid_public_key, data.data.push_endpoints)
 }
+
+// Reserve the initial connection slots for the active inbox. A slow optional
+// request should neither block the others nor fill every connection.
+let initializedForUser
+let unmounted = false
+onUnmounted(() => { unmounted = true })
+watch(() => {
+  const isInboxList = ['inbox', 'team-inbox', 'view-inbox'].includes(route.name)
+  return (!isInboxList || conversationStore.conversations.initialized) && userStore.userID
+}, (userID) => {
+  if (!userID || userID === initializedForUser) return
+  initializedForUser = userID
+  const pending = [
+    conversationStore.fetchStatuses, conversationStore.fetchAllDrafts, refreshPushSubscription,
+    viewStore.fetchViews, sharedViewStore.loadSharedViews, usersStore.fetchUsers, teamStore.fetchTeams,
+    inboxStore.fetchInboxes, conversationStore.fetchPriorities,
+    slaStore.fetchSlas, tagStore.fetchTags, customAttributeStore.fetchCustomAttributes, aiPromptStore.fetchPrompts
+  ]
+  const warmStores = async () => {
+    while (pending.length && !unmounted && userStore.userID === userID) {
+      const load = pending.shift()
+      try { await load() } catch { /* Other optional data can still load. */ }
+    }
+  }
+  for (let i = 0; i < 3; i++) void warmStores()
+}, { immediate: true, flush: 'post' })
 
 const createView = () => {
   view.value = {}

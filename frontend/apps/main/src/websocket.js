@@ -7,6 +7,7 @@ import { WS_EVENT, WS_EPHEMERAL_TYPES } from './constants/websocket'
 import { playNotificationSound } from '@shared-ui/composables/useNotificationSound'
 
 const RESUME_PONG_TIMEOUT_MS = 3000
+const HANDSHAKE_TIMEOUT_MS = 10000
 
 export class WebSocketClient {
   constructor() {
@@ -17,6 +18,7 @@ export class WebSocketClient {
     this.maxReconnectAttempts = 50
     this.isReconnecting = false
     this.reconnectTimer = null
+    this.handshakeTimer = null
     this.manualClose = false
     this.pingInterval = null
     this.resumeProbeTimer = null
@@ -40,7 +42,10 @@ export class WebSocketClient {
   connect () {
     if (this.isReconnecting || this.manualClose) return
 
-    if (this.socket) this.socket.close()
+    const previous = this.socket
+    this.socket = null
+    this.clearHandshake()
+    if (previous?.readyState === WebSocket.CONNECTING || previous?.readyState === WebSocket.OPEN) previous.close()
 
     try {
       this.socket = new WebSocket('/ws')
@@ -48,6 +53,14 @@ export class WebSocketClient {
       this.socket.addEventListener('message', this.handleMessage.bind(this))
       this.socket.addEventListener('error', this.handleError.bind(this))
       this.socket.addEventListener('close', this.handleClose.bind(this))
+      const socket = this.socket
+      // Retry a silent cold connection promptly, but allow slow handshakes on subsequent attempts.
+      const timeout = HANDSHAKE_TIMEOUT_MS * Math.min(1 + this.reconnectAttempts, 3)
+      this.handshakeTimer = setTimeout(() => {
+        if (this.socket !== socket || socket.readyState !== WebSocket.CONNECTING) return
+        socket.close()
+        this.reconnect()
+      }, timeout)
     } catch (error) {
       console.error('WebSocket connection error:', error)
       this.reconnect()
@@ -56,6 +69,7 @@ export class WebSocketClient {
 
   handleOpen (event) {
     if (event.target !== this.socket) return
+    this.clearHandshake()
     console.log('WebSocket connected')
     const wasReconnect = this.reconnectAttempts > 0
     this.clearReconnect()
@@ -169,12 +183,14 @@ export class WebSocketClient {
 
   handleError (event) {
     if (event.target !== this.socket) return
+    this.clearHandshake()
     console.error('WebSocket error:', event)
     this.reconnect()
   }
 
   handleClose (event) {
     if (event.target !== this.socket) return
+    this.clearHandshake()
     this.clearPing()
     if (!this.manualClose) {
       this.reconnect()
@@ -208,6 +224,11 @@ export class WebSocketClient {
     if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
     this.isReconnecting = false
+  }
+
+  clearHandshake () {
+    clearTimeout(this.handshakeTimer)
+    this.handshakeTimer = null
   }
 
   setupNetworkListeners () {
@@ -395,6 +416,7 @@ export class WebSocketClient {
 
   close () {
     this.manualClose = true
+    this.clearHandshake()
     this.clearReconnect()
     this.clearPing()
     this.connectionStore.setConnecting(false)

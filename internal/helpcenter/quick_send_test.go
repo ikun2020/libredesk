@@ -67,7 +67,7 @@ func TestQuickSendArticles(t *testing.T) {
 			t.Fatalf("quick send articles = %+v, want %+v, error %v", articles, want, err)
 		}
 	}
-	want := []models.QuickSendArticle{{ID: source.ID, Title: req.Title, Locale: req.Locale, Slug: req.Slug}}
+	want := []models.QuickSendArticle{{ID: source.ID, Title: req.Title, Locale: req.Locale, Slug: req.Slug, HelpCenterSlug: "docs"}}
 	assertArticles(want)
 
 	req.ShowInQuickSend = nil
