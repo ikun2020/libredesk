@@ -316,6 +316,15 @@ describe('manual viewport recalculation experiment', () => {
     })
   })
 
+  it('keeps a manual height experiment from overlapping a Duo fit request', () => {
+    prepare()
+    meta.dataset.duoFitPending = ''
+    meta.content = originalContent + ', viewport-fit=cover'
+    expect(recorder.recalculateViewport()).toBe(false)
+    expect(read().lastViewportRecalculationAttempt.reason).toBe('busy')
+    expect(meta.content).toBe(originalContent + ', viewport-fit=cover')
+  })
+
   it.each(['visual width', 'layout width'])(
     'rejects sub-unit pinch zoom when its %s differs from the window', mode => {
       prepare({ width: 867, height: 669, resumedHeight: 587 })

@@ -16,6 +16,9 @@ export function useVisualViewportHeight () {
   let lastDuoLayoutHeight = 0
   let frame = null
   let timers = []
+  let fitTimer = null
+  let fitAttempted = false
+  let restoreFit = null
 
   const isStandaloneTouch = () =>
     (window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true) &&
@@ -49,6 +52,54 @@ export function useVisualViewportHeight () {
     element?.matches('input, textarea, select, [role="textbox"]') ||
     element?.isContentEditable || element?.closest('[contenteditable="true"], [contenteditable=""]')
   )
+
+  // On the unfolded Duo, a field report measured 867×669 in landscape.
+  // After rotation/resume WebKit sometimes reserves the side bar AND the old
+  // portrait bar, giving the document itself 867×587 with a zero origin.
+  // These measurements identify the defect; they are never applied as CSS sizes.
+  const hasDuoStatusBarGap = () => {
+    if (Math.abs(window.innerWidth - 867) > 2 || document.hidden || !isStandaloneDuo()) return false
+    const { clientHeight } = document.documentElement
+    return Math.abs(clientHeight - 587) <= 2 && !isEditable(document.activeElement) &&
+      matchesLayoutWidth() && (viewport.scale === 1 || canUpdateAtSubUnitScale()) &&
+      Math.abs(window.innerHeight - clientHeight) < 1 && Math.abs(viewport.height - clientHeight) < 1 &&
+      !viewport.offsetTop && !viewport.offsetLeft && !viewport.pageTop && !viewport.pageLeft &&
+      !window.scrollY && !window.scrollX
+  }
+
+  const checkDuoFit = () => {
+    // A subsequent visit to landscape can encounter a new native inset.
+    if (window.innerWidth < DUO_INNER_MIN_WIDTH) fitAttempted = false
+    if (fitAttempted || !hasDuoStatusBarGap()) {
+      if (fitTimer !== null) window.clearTimeout(fitTimer)
+      fitTimer = null
+      return
+    }
+    if (fitTimer !== null) return
+    fitTimer = window.setTimeout(() => {
+      fitTimer = null
+      if (!hasDuoStatusBarGap()) return
+      const meta = document.querySelector('meta[name="viewport"]')
+      const original = meta?.content
+      if (!original || /(?:^|[,;\s])(?:height|viewport-fit)\s*=/i.test(original)) return
+      fitAttempted = true
+      // Ask WebKit to reconsider the native fit once, then restore the normal
+      // inset policy. Only the dimensions it actually returns size the app.
+      const temporary = original + ', viewport-fit=cover'
+      const undoTimer = window.setTimeout(() => {
+        restoreFit()
+        update()
+      }, 100)
+      restoreFit = () => {
+        window.clearTimeout(undoTimer)
+        if (meta.content === temporary) meta.content = original
+        delete meta.dataset.duoFitPending
+        restoreFit = null
+      }
+      meta.dataset.duoFitPending = ''
+      meta.content = temporary
+    }, 250)
+  }
 
   const updateKeyboardTop = height => {
     const active = document.activeElement
@@ -87,6 +138,7 @@ export function useVisualViewportHeight () {
   }
 
   const update = () => {
+    checkDuoFit()
     // Suspended documents can report zero or stale viewport dimensions.
     if (document.hidden) return false
     // Pinch zoom also shrinks visualViewport; keep the existing layout while zoomed.
@@ -136,8 +188,18 @@ export function useVisualViewportHeight () {
   const onVisibilityChange = () => {
     // Focus and keyboard geometry can settle separately across suspension.
     // Recompute panning from current focus on return instead of carrying it over.
-    if (document.hidden && isStandaloneDuo()) keyboardTop = 0
+    if (document.hidden) {
+      cancelDuoFit()
+      if (isStandaloneDuo()) keyboardTop = 0
+    }
     resume()
+  }
+
+  const cancelDuoFit = () => {
+    window.clearTimeout(fitTimer)
+    fitTimer = null
+    restoreFit?.()
+    fitAttempted = false
   }
 
   onMounted(() => {
@@ -146,6 +208,7 @@ export function useVisualViewportHeight () {
     viewport?.addEventListener('scroll', update)
     window.addEventListener('resize', resume)
     window.addEventListener('pageshow', resume)
+    window.addEventListener('pagehide', cancelDuoFit)
     window.addEventListener('focus', resume)
     window.addEventListener('orientationchange', resume)
     document.addEventListener('visibilitychange', onVisibilityChange)
@@ -155,10 +218,12 @@ export function useVisualViewportHeight () {
 
   onUnmounted(() => {
     cancelRestore()
+    cancelDuoFit()
     viewport?.removeEventListener('resize', update)
     viewport?.removeEventListener('scroll', update)
     window.removeEventListener('resize', resume)
     window.removeEventListener('pageshow', resume)
+    window.removeEventListener('pagehide', cancelDuoFit)
     window.removeEventListener('focus', resume)
     window.removeEventListener('orientationchange', resume)
     document.removeEventListener('visibilitychange', onVisibilityChange)

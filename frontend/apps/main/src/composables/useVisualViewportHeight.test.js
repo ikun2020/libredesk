@@ -31,10 +31,10 @@ const unfoldedDuo = () => {
   vi.stubGlobal('devicePixelRatio', 3)
   vi.stubGlobal('innerWidth', 867)
   vi.stubGlobal('innerHeight', 669)
-  vi.spyOn(document.documentElement, 'clientWidth', 'get').mockReturnValue(867)
+  const layoutWidth = vi.spyOn(document.documentElement, 'clientWidth', 'get').mockReturnValue(867)
   const layoutHeight = vi.spyOn(document.documentElement, 'clientHeight', 'get').mockReturnValue(669)
   const viewport = mockViewport({ width: 867, height: 669, pageTop: 0, offsetTop: 0, offsetLeft: 0 })
-  return { viewport, layoutHeight }
+  return { viewport, layoutWidth, layoutHeight }
 }
 
 beforeEach(() => {
@@ -72,6 +72,127 @@ afterEach(() => {
 })
 
 describe('visual viewport height', () => {
+  describe('Duo landscape status bar after rotation or resume', () => {
+    const original = 'width=device-width, initial-scale=1, interactive-widget=resizes-visual'
+    let meta
+    let changes
+    let duo
+    const sizeWindow = (width, height) => {
+      duo.layoutWidth.mockReturnValue(width)
+      duo.layoutHeight.mockReturnValue(height)
+      vi.stubGlobal('innerWidth', width)
+      vi.stubGlobal('innerHeight', height)
+      Object.assign(duo.viewport, { width, height })
+    }
+    const setHidden = value => {
+      hidden.mockReturnValue(value)
+      document.dispatchEvent(new Event('visibilitychange'))
+    }
+    beforeEach(() => {
+      duo = unfoldedDuo()
+      meta = document.createElement('meta')
+      meta.name = 'viewport'
+      meta.content = original
+      document.head.append(meta)
+      changes = new MutationObserver(() => {})
+      changes.observe(meta, { attributes: true, attributeFilter: ['content'] })
+    })
+    afterEach(() => {
+      changes.disconnect()
+      meta.remove()
+    })
+
+    it('negotiates once after portrait rotates to a persistently cropped landscape, then uses the returned dimensions', () => {
+      sizeWindow(669, 869)
+      mount()
+      vi.advanceTimersByTime(1000)
+      expect(changes.takeRecords()).toHaveLength(0)
+      sizeWindow(867, 587)
+      window.dispatchEvent(new Event('orientationchange'))
+      vi.advanceTimersByTime(249)
+      expect(meta.content).toBe(original)
+      vi.advanceTimersByTime(1)
+      expect(meta.content).toContain('viewport-fit=cover')
+      expect(height()).toBe('587px')
+      sizeWindow(867, 669)
+      duo.viewport.dispatchEvent(new Event('resize'))
+      vi.advanceTimersByTime(1000)
+      expect(meta.content).toBe(original)
+      expect(changes.takeRecords()).toHaveLength(2)
+      expect(height()).toBe('669px')
+      expect(pageTop()).toBe('0px')
+    })
+
+    it.each([1, 0.912])('keeps the reported height on a refused return at scale %s with matching widths', scale => {
+      mount()
+      setHidden(true)
+      setHidden(false)
+      vi.advanceTimersByTime(1000)
+      expect(changes.takeRecords()).toHaveLength(0)
+      setHidden(true)
+      sizeWindow(867, 587)
+      duo.viewport.scale = scale
+      setHidden(false)
+      vi.advanceTimersByTime(250)
+      expect(meta.content).toContain('viewport-fit=cover')
+      vi.advanceTimersByTime(100)
+      expect(meta.content).toBe(original)
+      expect(changes.takeRecords()).toHaveLength(2)
+      for (const event of ['focus', 'resize', 'orientationchange', 'pageshow']) {
+        window.dispatchEvent(new Event(event))
+        vi.advanceTimersByTime(1000)
+      }
+      expect(changes.takeRecords()).toHaveLength(0)
+      expect(height()).toBe('587px')
+      expect(pageTop()).toBe('0px')
+
+      setHidden(true)
+      setHidden(false)
+      vi.advanceTimersByTime(350)
+      expect(changes.takeRecords()).toHaveLength(2)
+    })
+
+    it.each(['browser tab', 'other iPhone', 'split window', 'editable', 'pinch', 'pan', 'transient gap'])(
+      'keeps the original fit for a %s', mode => {
+        sizeWindow(mode === 'split window' ? 385 : 867, 587)
+        if (mode === 'browser tab') window.matchMedia.mockReturnValue({ matches: false })
+        if (mode === 'other iPhone') vi.stubGlobal('screen', { width: 430, height: 932 })
+        if (mode === 'pinch') Object.assign(duo.viewport, { scale: 1.25, width: 694 })
+        if (mode === 'pan') Object.assign(duo.viewport, { offsetTop: 10, pageTop: 10 })
+        mount()
+        if (mode === 'editable') {
+          const input = document.createElement('textarea')
+          input.value = 'Unsent draft'
+          host.querySelector('.app-shell').append(input)
+          input.focus()
+        }
+        if (mode === 'transient gap') {
+          vi.advanceTimersByTime(200)
+          sizeWindow(867, 669)
+          duo.viewport.dispatchEvent(new Event('resize'))
+        }
+        vi.advanceTimersByTime(1200)
+        expect(changes.takeRecords()).toHaveLength(0)
+        if (mode === 'editable') expect(document.activeElement.value).toBe('Unsent draft')
+      }
+    )
+
+    it.each(['hide', 'unmount'])('restores the original metadata when interrupted by %s', action => {
+      sizeWindow(867, 587)
+      mount()
+      vi.advanceTimersByTime(250)
+      expect(meta.content).toContain('viewport-fit=cover')
+      if (action === 'hide') setHidden(true)
+      else {
+        app.unmount()
+        app = null
+      }
+      expect(meta.content).toBe(original)
+      vi.advanceTimersByTime(5000)
+      expect(changes.takeRecords()).toHaveLength(2)
+    })
+  })
+
   it.each([false, true])('keeps the unfolded Duo shell usable for a short viewport sample (focused: %s)', focused => {
     const { viewport } = unfoldedDuo()
     mount()

@@ -176,6 +176,7 @@ export function createViewportRecorder ({ win = window, version = '' } = {}) {
     const viewport = win.visualViewport
     const baseline = report.settledBaseline || report.baseline
     const meta = doc.querySelector('meta[name="viewport"]')
+    if (meta?.hasAttribute('data-duo-fit-pending')) return rejectRecalculation('busy')
     const original = meta?.getAttribute('content')
     const targetHeight = Math.round(baseline?.visualViewport?.height)
     if (!isStandaloneTouch()) return rejectRecalculation('not-standalone-touch')
