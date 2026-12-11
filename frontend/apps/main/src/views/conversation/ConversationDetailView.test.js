@@ -1,11 +1,18 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, h, nextTick, ref } from 'vue'
+import { createApp, h, nextTick, reactive, ref } from 'vue'
 import mitt from 'mitt'
 import { EMITTER_EVENTS } from '@main/constants/emitterEvents.js'
 
 const containerWidth = ref(0)
 const compactViewport = ref(false)
+const store = reactive({
+  current: {},
+  conversation: { loading: false, errorMessage: '' },
+  messages: { loading: false },
+  fetchConversation: vi.fn(),
+  fetchMessages: vi.fn()
+})
 
 vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }))
 vi.mock('@vueuse/core', async (importOriginal) => ({
@@ -14,11 +21,7 @@ vi.mock('@vueuse/core', async (importOriginal) => ({
   useMediaQuery: () => compactViewport
 }))
 vi.mock('@main/stores/conversation', () => ({
-  useConversationStore: () => ({
-    current: {},
-    conversation: { loading: false },
-    messages: { loading: false }
-  })
+  useConversationStore: () => store
 }))
 vi.mock('@main/features/conversation/Conversation.vue', () => ({
   default: { props: ['detailsOpen'], setup: () => () => h('div') }
@@ -38,11 +41,11 @@ const settle = async () => {
   for (let i = 0; i < 10; i++) await nextTick()
 }
 
-const mount = async () => {
+const mount = async (props) => {
   host = document.createElement('div')
   document.body.append(host)
   emitter = mitt()
-  app = createApp(ConversationDetailView)
+  app = createApp(ConversationDetailView, props)
   app.config.globalProperties.$t = (key) => key
   app.config.globalProperties.emitter = emitter
   app.mount(host)
@@ -71,6 +74,9 @@ const resizeContainer = async (width) => {
 
 beforeEach(() => {
   localStorage.clear()
+  store.conversation.errorMessage = ''
+  store.current = {}
+  vi.clearAllMocks()
   containerWidth.value = 0
   compactViewport.value = false
   resizeObservers = new Set()
@@ -98,6 +104,24 @@ afterEach(() => {
   unmount()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+it('shows a retry for a failed desktop detail without reloading a successful message read', async () => {
+  containerWidth.value = 1000
+  store.current = { uuid: 'old' }
+  await mount({ uuid: 'new' })
+  store.conversation.errorMessage = 'Request timed out'
+  await settle()
+  expect(host.querySelector('[role="alert"]').textContent).toBe('Request timed out')
+  const retry = host.querySelector('[role="alert"] + button')
+  retry.click()
+  expect(store.fetchConversation).toHaveBeenCalledTimes(2)
+  expect(store.fetchConversation).toHaveBeenLastCalledWith('new')
+  expect(store.fetchMessages).toHaveBeenCalledTimes(1)
+  store.current = { uuid: 'new' }
+  store.conversation.errorMessage = ''
+  await settle()
+  expect(host.querySelector('[role="alert"]')).toBeNull()
 })
 
 describe('conversation sidebar preferences', () => {

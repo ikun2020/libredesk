@@ -7,7 +7,7 @@ import { useUsersStore } from '@main/stores/users'
 import { useNotificationStore } from '@main/stores/notification'
 import { WebSocketClient } from '@main/websocket'
 
-const { api } = vi.hoisted(() => ({ api: {
+const { api, emit } = vi.hoisted(() => ({ emit: vi.fn(), api: {
   getConversationMessage: vi.fn(), getConversationMessages: vi.fn(), updateAssigneeLastSeen: vi.fn(),
   markConversationAsUnread: vi.fn(), getConversation: vi.fn(), getAllConversations: vi.fn(), getUsersCompact: vi.fn(),
   getAssignedConversations: vi.fn(), getTeamUnassignedConversations: vi.fn(),
@@ -18,7 +18,7 @@ vi.mock('vue-router', () => ({ useRouter: () => ({
   currentRoute: ref({ name: 'inbox-conversation', params: { uuid: 'conversation-a' } })
 }) }))
 vi.mock('@main/stores/user', () => ({ useUserStore: () => ({ userID: 7, user: {}, can: () => true }) }))
-vi.mock('@main/composables/useEmitter', () => ({ useEmitter: () => ({ emit: vi.fn() }) }))
+vi.mock('@main/composables/useEmitter', () => ({ useEmitter: () => ({ emit }) }))
 vi.mock('@main/websocket', async importOriginal => ({
   ...await importOriginal(),
   subscribeToConversation: vi.fn(),
@@ -26,7 +26,10 @@ vi.mock('@main/websocket', async importOriginal => ({
   subscribeListReplace: vi.fn()
 }))
 vi.mock('@main/i18n', () => ({ getI18n: () => ({ global: { t: key => key } }) }))
-vi.mock('@shared-ui/utils/http.js', () => ({ handleHTTPError: error => error }))
+vi.mock('@shared-ui/utils/http.js', async importOriginal => ({
+  ...await importOriginal(),
+  handleHTTPError: error => error
+}))
 
 const oldMessage = { id: 1, uuid: 'old-message', created_at: '2026-01-01T00:00:00Z', type: 'incoming' }
 const reply = { id: 2, uuid: 'new-reply', created_at: '2026-01-01T00:00:01Z', type: 'incoming', conversation_uuid: 'conversation-a' }
@@ -48,6 +51,70 @@ const setup = () => {
 
 describe('recovering missed conversation messages', () => {
   const page = (results, page = 1, total_pages = 1) => ({ data: { data: { results, page, total_pages } } })
+
+  it('keeps cached messages during a network failure and recovers on the next visit without a popup', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = setup()
+      store.conversations.data[0].last_message_at = oldMessage.created_at
+      const timeout = { code: 'ECONNABORTED', message: 'timeout' }
+      api.getConversationMessages.mockRejectedValueOnce(timeout).mockRejectedValueOnce(timeout)
+      const first = store.fetchMessages('conversation-a', false, true)
+      const concurrent = store.fetchMessages('conversation-a', false, true)
+      await vi.advanceTimersByTimeAsync(3000)
+      await Promise.all([first, concurrent])
+      expect(api.getConversationMessages).toHaveBeenCalledTimes(2)
+      expect(store.conversationMessages).toEqual([oldMessage])
+      expect(store.messages.errorMessage).toBe('')
+      expect(emit).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ variant: 'destructive' }))
+
+      api.getConversationMessages.mockResolvedValueOnce(page([reply, oldMessage]))
+      await store.fetchMessages('conversation-a')
+      expect(store.conversationMessages.map(message => message.uuid)).toEqual([oldMessage.uuid, reply.uuid])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows an initial history failure inline for the selected conversation and clears it on successful retry', async () => {
+    const store = setup()
+    store.messages.data.purgeConversation('conversation-a')
+    const denied = { response: { status: 403 }, message: 'Forbidden' }
+    api.getConversationMessages.mockRejectedValueOnce(denied)
+    await store.fetchMessages('conversation-a')
+    expect(store.messages).toMatchObject({ errorUUID: 'conversation-a', errorMessage: 'Forbidden', fetching: false })
+    expect(emit).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ variant: 'destructive' }))
+    expect(api.getConversationMessages).toHaveBeenCalledOnce()
+
+    api.getConversationMessages.mockResolvedValueOnce(page([reply]))
+    await store.fetchMessages('conversation-a')
+    expect(store.messages).toMatchObject({ errorUUID: null, errorMessage: '' })
+    expect(store.conversationMessages.map(message => message.uuid)).toEqual([reply.uuid])
+  })
+
+  it('finishes a requested history page before syncing newer replies on resume', async () => {
+    const store = setup()
+    const older = { ...oldMessage, uuid: 'older', created_at: '2025-12-01T00:00:00Z' }
+    const pending = Promise.withResolvers()
+    api.getConversationMessages.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(page([reply, oldMessage]))
+    const history = store.fetchNextMessages()
+    store.refreshInboxAfterResume()
+    store.refreshInboxAfterResume()
+    expect(api.getConversationMessages.mock.calls.map(([, params]) => params.page)).toEqual([2])
+    pending.resolve(page([older], 2, 2))
+    await history
+    await vi.waitFor(() => expect(store.conversationMessages.map(message => message.uuid))
+      .toEqual([older.uuid, oldMessage.uuid, reply.uuid]))
+    expect(api.getConversationMessages.mock.calls.map(([, params]) => params.page)).toEqual([2, 1])
+  })
+
+  it('keeps an explicit pagination failure visible and preserves the previous page cursor', async () => {
+    const store = setup()
+    api.getConversationMessages.mockRejectedValueOnce({ response: { status: 403 }, message: 'Forbidden' })
+    await store.fetchNextMessages()
+    expect(store.messages.data.getLastFetchedPage('conversation-a')).toBe(1)
+    expect(emit).toHaveBeenCalledWith(expect.anything(), { variant: 'destructive', description: 'Forbidden' })
+  })
 
   it('recovers a reply when the list preview is newer than the cached conversation', async () => {
     const store = setup()
@@ -288,6 +355,49 @@ describe('inbox list navigation', () => {
       visible.mockRestore()
       vi.useRealTimers()
     }
+  })
+})
+
+describe('opening a conversation during a network interruption', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  it('retries a failed detail read once, then restores the detail when the connection returns', async () => {
+    const store = useConversationStore()
+    const failure = { code: 'ECONNABORTED', message: 'timeout' }
+    const detail = { data: { data: { uuid: 'conversation-a' } } }
+    api.getConversation.mockRejectedValueOnce(failure).mockRejectedValueOnce(failure).mockResolvedValueOnce(detail)
+    api.getConversationMessages.mockResolvedValueOnce({ data: { data: { results: [], page: 1, total_pages: 1 } } })
+
+    const read = store.fetchConversation('conversation-a')
+    await vi.advanceTimersByTimeAsync(1500)
+    await read
+    expect(api.getConversation).toHaveBeenCalledTimes(2)
+    expect(store.conversation.errorMessage).toBeTruthy()
+
+    store.refreshInboxAfterResume()
+    store.refreshInboxAfterResume()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(api.getConversation).toHaveBeenCalledTimes(3)
+    expect(store.current.uuid).toBe('conversation-a')
+    expect(store.conversation.errorMessage).toBe('')
+  })
+
+  it('leaves permission errors visible without automatically retrying the detail read', async () => {
+    const store = useConversationStore()
+    api.getConversation.mockRejectedValueOnce({ response: { status: 403 }, message: 'Forbidden' })
+    api.getConversationMessages.mockResolvedValueOnce({ data: { data: { results: [], page: 1, total_pages: 1 } } })
+    await store.fetchConversation('conversation-a')
+    store.refreshInboxAfterResume()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(api.getConversation).toHaveBeenCalledTimes(1)
+    expect(store.conversation.errorMessage).toBeTruthy()
   })
 })
 

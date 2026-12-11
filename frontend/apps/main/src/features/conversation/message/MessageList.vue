@@ -2,8 +2,16 @@
   <div class="flex flex-col relative h-full">
     <div ref="threadEl" class="flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]" @scroll="handleScroll">
       <div ref="contentEl" class="history-content min-h-full px-4 pb-10 relative">
+        <div
+          v-if="conversationStore.messages.errorMessage && conversationStore.messages.errorUUID === conversationStore.current?.uuid"
+          class="flex flex-col items-center gap-2 py-6 text-center"
+        >
+          <p class="text-sm text-muted-foreground" role="alert">{{ conversationStore.messages.errorMessage }}</p>
+          <Button variant="outline" size="sm" @click="conversationStore.fetchMessages(conversationStore.current.uuid)">
+            {{ $t('globals.terms.tryAgain') }}
+          </Button>
+        </div>
         <MessagesSkeleton :count="10" v-if="conversationStore.messages.loading" />
-
         <TransitionGroup
           v-else
           :key="conversationStore.current?.uuid"
@@ -87,6 +95,7 @@ import ActivityMessageBubble from './ActivityMessageBubble.vue'
 import { useConversationStore } from '@main/stores/conversation'
 import { useUserStore } from '@main/stores/user'
 import { Loader2 } from 'lucide-vue-next'
+import { Button } from '@shared-ui/components/ui/button'
 import ScrollToBottomButton from '@shared-ui/components/ScrollToBottomButton'
 import DaySeparator from '@shared-ui/components/DaySeparator'
 import { useWorkspaceDateTime } from '@main/composables/useWorkspaceDateTime'

@@ -1,7 +1,7 @@
 import { ref, computed, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { useThrottleFn } from '@vueuse/core'
-import { handleHTTPError } from '@shared-ui/utils/http.js'
+import { handleHTTPError, isTransientHTTPError } from '@shared-ui/utils/http.js'
 import { useEmitter } from '@main/composables/useEmitter'
 import { EMITTER_EVENTS } from '@main/constants/emitterEvents'
 import { updateAppBadge } from '@main/utils/appBadge'
@@ -17,6 +17,7 @@ export const useNotificationStore = defineStore('notification', () => {
   let statsRequest = 0
   let notificationsRequest = 0
   let requestedEnd = 0
+  let foregroundListPending = false
 
   const hasUnread = computed(() => unreadCount.value > 0)
   watch(hasUnread, (value) => updateAppBadge(value))
@@ -30,9 +31,11 @@ export const useNotificationStore = defineStore('notification', () => {
   )
 
   // Fetch notifications with pagination
-  const fetchNotifications = async (limit = 30, offset = 0, append = false, { silent = false } = {}) => {
+  const fetchNotifications = async (limit = 30, offset = 0, append = false, { background = false } = {}) => {
     const request = ++notificationsRequest
     requestedEnd = offset + limit
+    // A refresh can replace a page the agent opened. Its result still belongs to that foreground action.
+    if (!background) foregroundListPending = true
     isLoading.value = true
     try {
       const data = []
@@ -53,13 +56,16 @@ export const useNotificationStore = defineStore('notification', () => {
 
       hasMore.value = data.length === limit
     } catch (error) {
-      if (request !== notificationsRequest || silent) return
+      if (request !== notificationsRequest || (!foregroundListPending && isTransientHTTPError(error))) return
       emitter.emit(EMITTER_EVENTS.SHOW_TOAST, {
         variant: 'destructive',
         description: handleHTTPError(error).message
       })
     } finally {
-      if (request === notificationsRequest) isLoading.value = false
+      if (request === notificationsRequest) {
+        foregroundListPending = false
+        isLoading.value = false
+      }
     }
   }
 
@@ -118,13 +124,13 @@ export const useNotificationStore = defineStore('notification', () => {
     }
   }
 
-  const refresh = (reloadList, options) => {
+  const refresh = (reloadList) => {
     const stats = fetchStats()
     if (!reloadList) return stats
 
     const pendingEnd = isLoading.value ? requestedEnd : 0
     const limit = Math.max(30, notifications.value.length, pendingEnd)
-    return Promise.all([stats, fetchNotifications(limit, 0, false, options)])
+    return Promise.all([stats, fetchNotifications(limit, 0, false, { background: true })])
   }
 
   const refreshConversationRead = (uuid) =>
@@ -133,7 +139,7 @@ export const useNotificationStore = defineStore('notification', () => {
   // An alert can arrive after the conversation read, or already be included in a stats response.
   const refreshNewNotification = () => refresh(notificationsRequest > 0)
   // Focus, visibility, and socket reconnection can fire together after resuming.
-  const refreshAfterResume = useThrottleFn(() => refresh(notificationsRequest > 0, { silent: true }), 500)
+  const refreshAfterResume = useThrottleFn(() => refresh(notificationsRequest > 0), 500)
 
   // Mark all notifications as read
   const markAllAsRead = async () => {

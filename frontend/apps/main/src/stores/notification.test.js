@@ -4,13 +4,13 @@ import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
 import { useNotificationStore } from './notification'
 
-const { getNotificationStats, getNotifications } = vi.hoisted(() => ({
+const { getNotificationStats, getNotifications, emit } = vi.hoisted(() => ({
   getNotificationStats: vi.fn(),
-  getNotifications: vi.fn()
+  getNotifications: vi.fn(),
+  emit: vi.fn()
 }))
 vi.mock('@main/api', () => ({ default: { getNotificationStats, getNotifications } }))
-vi.mock('@main/composables/useEmitter', () => ({ useEmitter: () => ({ emit: vi.fn() }) }))
-vi.mock('@shared-ui/utils/http.js', () => ({ handleHTTPError: error => error }))
+vi.mock('@main/composables/useEmitter', () => ({ useEmitter: () => ({ emit }) }))
 
 const notification = (id, conversationUUID, isRead = false) => ({ id, conversation_uuid: conversationUUID, is_read: isRead })
 
@@ -58,6 +58,48 @@ describe('app badge', () => {
 })
 
 describe('conversation read refresh', () => {
+  it('preserves notifications through temporary background failures and refreshes on the next event', async () => {
+    const store = useNotificationStore()
+    const alert = notification(1, 'conversation-a')
+    getNotifications.mockResolvedValueOnce({ data: { data: [alert] } })
+    await store.fetchNotifications()
+    const timeout = { code: 'ECONNABORTED', request: {} }
+    getNotifications.mockRejectedValueOnce(timeout).mockRejectedValueOnce(timeout)
+    await store.refreshNewNotification()
+    await store.refreshConversationRead('conversation-a')
+    expect(emit).not.toHaveBeenCalled()
+    expect(store.notifications).toEqual([alert])
+
+    const updated = { ...alert, is_read: true }
+    getNotifications.mockResolvedValueOnce({ data: { data: [updated] } })
+    await store.refreshNewNotification()
+    expect(store.notifications).toEqual([updated])
+  })
+
+  it('reports a persistent error on a background read', async () => {
+    const store = useNotificationStore()
+    await store.fetchNotifications()
+    getNotifications.mockRejectedValueOnce({ response: { status: 403, data: { message: 'Forbidden' } } })
+    await store.refreshNewNotification()
+    expect(emit).toHaveBeenCalledWith(expect.anything(), { variant: 'destructive', description: 'Forbidden' })
+  })
+
+  it('reports a timeout once if a background refresh replaces the agent’s pending request', async () => {
+    const store = useNotificationStore()
+    let failOld
+    getNotifications.mockImplementationOnce(() => new Promise((resolve, reject) => { failOld = reject }))
+    const oldLoad = store.fetchNotifications()
+    const timeout = { code: 'ECONNABORTED', request: {} }
+    getNotifications.mockRejectedValueOnce(timeout)
+    await store.refreshNewNotification()
+    failOld(timeout)
+    await oldLoad
+    expect(emit).toHaveBeenCalledTimes(1)
+    getNotifications.mockRejectedValueOnce(timeout)
+    await store.refreshNewNotification()
+    expect(emit).toHaveBeenCalledTimes(1)
+  })
+
   it('reconciles an open notification list and unread count after missing cross-device events', async () => {
     const store = useNotificationStore()
     const readOnPhone = notification(1, 'conversation-a')

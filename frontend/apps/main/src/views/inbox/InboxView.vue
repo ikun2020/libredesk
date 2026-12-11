@@ -89,9 +89,7 @@ useEventListener(window, 'pageshow', (event) => {
   if (event.persisted) conversationStore.refreshInboxAfterResume()
 })
 
-useEventListener(window, 'online', () => {
-  if (conversationStore.conversations.errorMessage) conversationStore.refreshInboxAfterResume()
-})
+useEventListener(window, 'online', () => conversationStore.refreshInboxAfterResume())
 
 watch([type, teamID, viewID], fetchForCurrentRoute)
 </script>

@@ -228,8 +228,8 @@ document.addEventListener('click', unlockAudio)
 document.addEventListener('touchstart', unlockAudio)
 
 onMounted(() => {
-  initToaster()
-  listenViewRefresh()
+  emitter.on(EMITTER_EVENTS.SHOW_TOAST, showToast)
+  emitter.on(EMITTER_EVENTS.REFRESH_LIST, refreshViews)
   emitter.on(EMITTER_EVENTS.OPEN_CREATE_CONVERSATION, openCreateConversation)
   emitter.on(EMITTER_EVENTS.OPEN_VIEW_FORM, createView)
   if (!Object.keys(settingsStore.settings).length) void settingsStore.fetchSettings('general')
@@ -262,7 +262,15 @@ const refreshPushSubscription = async () => {
 // request should neither block the others nor fill every connection.
 let initializedForUser
 let unmounted = false
-onUnmounted(() => { unmounted = true })
+onUnmounted(() => {
+  unmounted = true
+  emitter.off(EMITTER_EVENTS.SHOW_TOAST, showToast)
+  emitter.off(EMITTER_EVENTS.REFRESH_LIST, refreshViews)
+  emitter.off(EMITTER_EVENTS.OPEN_CREATE_CONVERSATION, openCreateConversation)
+  emitter.off(EMITTER_EVENTS.OPEN_VIEW_FORM, createView)
+  document.removeEventListener('click', unlockAudio)
+  document.removeEventListener('touchstart', unlockAudio)
+})
 watch(() => {
   const isInboxList = ['inbox', 'team-inbox', 'view-inbox'].includes(route.name)
   return (!isInboxList || conversationStore.conversations.initialized) && userStore.userID
@@ -309,23 +317,20 @@ const deleteView = async (view) => {
   }
 }
 
-const initToaster = () => {
-  emitter.on(EMITTER_EVENTS.SHOW_TOAST, (message) => {
-    if (!message.description) return
-    if (message.variant === 'destructive') {
-      sooner.error(message.description)
-    } else if (message.variant === 'warning') {
-      sooner.warning(message.description)
-    } else if (message.variant === 'info') {
-      sooner.info(message.description)
-    } else {
-      sooner.success(message.description)
-    }
-  })
-}
-
-const listenViewRefresh = () => {
-  emitter.on(EMITTER_EVENTS.REFRESH_LIST, refreshViews)
+const networkErrorKeys = ['http.offline', 'http.timeout', 'http.noResponse']
+const showToast = ({ description, variant }) => {
+  if (!description) return
+  if (variant === 'destructive') {
+    // Several independent startup requests can report the same connectivity failure.
+    const id = networkErrorKeys.find(key => t(key) === description)
+    sooner.error(description, id ? { id } : undefined)
+  } else if (variant === 'warning') {
+    sooner.warning(description)
+  } else if (variant === 'info') {
+    sooner.info(description)
+  } else {
+    sooner.success(description)
+  }
 }
 
 const refreshViews = async (data) => {

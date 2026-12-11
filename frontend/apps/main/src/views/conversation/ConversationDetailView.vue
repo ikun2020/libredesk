@@ -1,16 +1,16 @@
 <template>
   <div ref="detailContainerRef" class="relative h-full min-h-0">
     <div
-      v-if="isLoading && !showDuoPlaceholder"
+      v-if="isLoading && !showPlaceholder"
       class="conv-progress absolute inset-x-0 top-0 h-0.5 z-50 pointer-events-none"
     />
     <div
-      v-if="showDuoPlaceholder"
+      v-if="showPlaceholder"
       class="duo-conversation-placeholder absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card p-4 text-center"
     >
       <template v-if="conversationStore.conversation.errorMessage">
         <p class="text-sm text-muted-foreground" role="alert">{{ conversationStore.conversation.errorMessage }}</p>
-        <Button variant="outline" @click="fetchConversation(props.uuid)">
+        <Button variant="outline" @click="conversationStore.fetchConversation(props.uuid)">
           {{ $t('globals.terms.tryAgain') }}
         </Button>
       </template>
@@ -20,8 +20,8 @@
       v-if="showContent && panelGroupWidth > 0"
       direction="horizontal"
       class="h-full min-h-0 transition-opacity duration-200"
-      :class="{ 'opacity-60': isDimmed, invisible: showDuoPlaceholder }"
-      :inert="isDimmed || showDuoPlaceholder"
+      :class="{ 'opacity-60': isDimmed, invisible: showPlaceholder }"
+      :inert="isDimmed || showPlaceholder"
       @layout="onLayoutChange"
     >
       <!-- Conversation Content Panel -->
@@ -122,15 +122,16 @@ watch(useDetailsDrawer, () => {
 const showContent = computed(
   () => conversationStore.current || conversationStore.conversation.loading
 )
-const showDuoPlaceholder = computed(
-  () => duoSplit.value && !!props.uuid && conversationStore.current?.uuid !== props.uuid
+const waitingForDetail = computed(() => !!props.uuid && conversationStore.current?.uuid !== props.uuid)
+const showPlaceholder = computed(() =>
+  waitingForDetail.value && (duoSplit.value || !!conversationStore.conversation.errorMessage)
 )
 
 const isLoading = computed(
   () => conversationStore.conversation.loading || conversationStore.messages.loading
 )
 
-const isDimmed = computed(() => !duoSplit.value && conversationStore.conversation.loading)
+const isDimmed = computed(() => !duoSplit.value && (waitingForDetail.value || conversationStore.conversation.loading))
 
 const toggleSidebar = () => {
   if (useDetailsDrawer.value) {

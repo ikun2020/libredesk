@@ -1,7 +1,8 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, ref, watch, watchEffect } from 'vue'
 import { useRouter } from 'vue-router'
-import { handleHTTPError } from '@shared-ui/utils/http.js'
+import { handleHTTPError, isTransientHTTPError } from '@shared-ui/utils/http.js'
+import { retryConversationRead } from '@main/api/retry-conversation-read'
 import { TYPING_RECEIVE_TIMEOUT } from '@shared-ui/composables/useTypingIndicator.js'
 import { deepMerge } from '@shared-ui/utils/object.js'
 import { getContactDisplayName } from '@main/utils/contact-display-name'
@@ -215,6 +216,8 @@ export const useConversationStore = defineStore('conversation', () => {
   const messages = reactive({
     data: new MessageCache(),
     pending: new Map(),
+    errorMessage: '',
+    errorUUID: null,
     fetchingLatest: false,
     loading: false,
     fetching: false,
@@ -461,7 +464,7 @@ export const useConversationStore = defineStore('conversation', () => {
 
   async function fetchConversation (uuid) {
     activeConversationLoad?.guard?.cancel()
-    const load = {}
+    const load = { uuid, retryOnResume: false }
     activeConversationLoad = load
     conversation.errorMessage = ''
     const cached = conversationDataCache.get(uuid)
@@ -474,7 +477,10 @@ export const useConversationStore = defineStore('conversation', () => {
     }
     load.guard = delayedLoading(conversation, 'loading', 300, 0)
     try {
-      const resp = await api.getConversation(uuid)
+      const resp = await retryConversationRead(
+        () => api.getConversation(uuid),
+        () => activeConversationLoad === load && isViewingConversation(uuid)
+      )
       if (activeConversationLoad !== load) return
       rememberAssignee(resp.data.data)
       conversation.data = resp.data.data
@@ -482,14 +488,11 @@ export const useConversationStore = defineStore('conversation', () => {
       subscribeToConversation(uuid)
       cacheConversationData(uuid, conversation.data)
     } catch (error) {
-      if (activeConversationLoad !== load) return
+      if (activeConversationLoad !== load || !isViewingConversation(uuid)) return
       const result = handleHTTPError(error)
       if (result.canceled) return
+      load.retryOnResume = isTransientHTTPError(error)
       conversation.errorMessage = result.message
-      emitter.emit(EMITTER_EVENTS.SHOW_TOAST, {
-        variant: 'destructive',
-        description: conversation.errorMessage
-      })
     } finally {
       if (activeConversationLoad === load) load.guard.release()
     }
@@ -526,6 +529,13 @@ export const useConversationStore = defineStore('conversation', () => {
     return time > 0 && time > messages.data.getLatestPersistedAt(uuid)
   }
 
+  function readMessagePage (load, page) {
+    return retryConversationRead(
+      () => api.getConversationMessages(load.uuid, { page, page_size: MESSAGE_LIST_PAGE_SIZE }),
+      () => activeMessageLoad === load && isViewingConversation(load.uuid)
+    )
+  }
+
   async function fetchRecentMessages (load, reloadHistory) {
     const { uuid } = load
     const latestFetchedAt = messages.data.getLatestFetchedAt(uuid)
@@ -534,7 +544,7 @@ export const useConversationStore = defineStore('conversation', () => {
     let reachedHistoryTail = !historyTail
     const pages = []
     for (let page = 1; ; page++) {
-      const response = await api.getConversationMessages(uuid, { page, page_size: MESSAGE_LIST_PAGE_SIZE })
+      const response = await readMessagePage(load, page)
       if (activeMessageLoad !== load) return
       const result = response.data?.data || {}
       const results = result.results || []
@@ -563,12 +573,22 @@ export const useConversationStore = defineStore('conversation', () => {
     }
   }
 
-  async function fetchMessages (uuid, fetchNextPage = false, refresh = false) {
+  function fetchMessages (uuid, fetchNextPage = false, refresh = false) {
+    if (activeMessageLoad?.uuid === uuid && activeMessageLoad.fetchNextPage === fetchNextPage &&
+        (messages.fetching || messages.fetchingLatest)) return activeMessageLoad.request
     activeMessageLoad?.guard?.cancel()
     const load = { uuid, fetchNextPage }
     activeMessageLoad = load
+    messages.errorUUID = null
+    messages.errorMessage = ''
     messages.fetching = false
     messages.fetchingLatest = false
+    load.request = loadMessages(load, refresh)
+    return load.request
+  }
+
+  async function loadMessages (load, refresh) {
+    const { uuid, fetchNextPage } = load
     const cachedHistory = messages.data.getLastFetchedPage(uuid) > 0
     const listRow = conversations.data.find(conversation => conversation.uuid === uuid)
     const listTimestamp = listRow?.last_message_at
@@ -581,9 +601,10 @@ export const useConversationStore = defineStore('conversation', () => {
       try {
         await fetchRecentMessages(load, reloadHistory)
       } catch (error) {
-        if (activeMessageLoad !== load) return
+        if (activeMessageLoad !== load || !isViewingConversation(uuid)) return
+        staleConversationUUIDs.add(uuid)
         const result = handleHTTPError(error)
-        if (!result.canceled) {
+        if (!result.canceled && !isTransientHTTPError(error)) {
           emitter.emit(EMITTER_EVENTS.SHOW_TOAST, {
             variant: 'destructive',
             description: result.message
@@ -592,6 +613,7 @@ export const useConversationStore = defineStore('conversation', () => {
       } finally {
         if (activeMessageLoad === load) messages.fetchingLatest = false
       }
+      return
     }
 
     if (!fetchNextPage && messages.data.getLastFetchedPage(uuid) > 0) {
@@ -602,7 +624,7 @@ export const useConversationStore = defineStore('conversation', () => {
     messages.fetching = true
     const page = messages.data.getLastFetchedPage(uuid) + 1
     try {
-      const response = await api.getConversationMessages(uuid, { page, page_size: MESSAGE_LIST_PAGE_SIZE })
+      const response = await readMessagePage(load, page)
       if (activeMessageLoad !== load) return
       const result = response.data?.data || {}
       messages.data.addMessages(uuid, result.results || [], result.page, result.total_pages)
@@ -610,13 +632,17 @@ export const useConversationStore = defineStore('conversation', () => {
       clearPendingMessages(uuid)
       incrementMessageVersion()
     } catch (error) {
-      if (activeMessageLoad !== load) return
+      if (activeMessageLoad !== load || !isViewingConversation(uuid)) return
       const result = handleHTTPError(error)
-      if (!result.canceled) {
+      if (result.canceled) return
+      if (fetchNextPage) {
         emitter.emit(EMITTER_EVENTS.SHOW_TOAST, {
           variant: 'destructive',
           description: result.message
         })
+      } else {
+        messages.errorMessage = result.message
+        messages.errorUUID = uuid
       }
     } finally {
       if (activeMessageLoad === load) {
@@ -628,19 +654,24 @@ export const useConversationStore = defineStore('conversation', () => {
 
   async function fetchNextMessages () {
     const uuid = conversation.data?.uuid
-    if (uuid && isViewingConversation(uuid) && !messages.fetchingLatest) return fetchMessages(uuid, true)
+    if (uuid && isViewingConversation(uuid) && messages.data.getLastFetchedPage(uuid) > 0 &&
+        !messages.fetchingLatest) return fetchMessages(uuid, true)
   }
 
   function refreshOpenMessages (uuid) {
-    if (activeMessageLoad?.uuid === uuid && !activeMessageLoad.fetchNextPage &&
-        (messages.fetching || messages.fetchingLatest)) return
+    const load = activeMessageLoad
+    if (load?.uuid === uuid && load.fetchNextPage && messages.fetching) {
+      return load.request.then(() => {
+        if (load === activeMessageLoad && isViewingConversation(uuid)) return fetchMessages(uuid, false, true)
+      })
+    }
     return fetchMessages(uuid, false, true)
   }
 
   function ensureLinkedMessage (uuid, messageUUID) {
     if (typeof messageUUID !== 'string' || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(messageUUID)) return
     if (isViewingConversation(uuid) && !messages.data.hasMessage(uuid, messageUUID)) {
-      return fetchMessage(uuid, messageUUID)
+      return fetchMessage(uuid, messageUUID, true)
     }
   }
 
@@ -649,14 +680,20 @@ export const useConversationStore = defineStore('conversation', () => {
   }
 
   function refreshInboxAfterResume () {
-    if (!isInboxVisible()) return
+    if (!isInboxVisible() || navigator.onLine === false) return
     const { params } = router.currentRoute.value
     if (!conversations.fetching) fetchFirstPageConversations()
-    if (params.uuid) refreshOpenMessages(params.uuid)
+    if (params.uuid) {
+      if (activeConversationLoad?.uuid === params.uuid && activeConversationLoad.retryOnResume) {
+        void fetchConversation(params.uuid)
+      }
+      refreshOpenMessages(params.uuid)
+    }
   }
 
-  async function fetchMessage (conversationUUID, messageUUID) {
+  async function fetchMessage (conversationUUID, messageUUID, linked = false) {
     messages.pending.set(messageUUID, conversationUUID)
+    let failure
     try {
       const response = await api.getConversationMessage(conversationUUID, messageUUID)
       if (response?.data?.data) {
@@ -668,16 +705,28 @@ export const useConversationStore = defineStore('conversation', () => {
         return cached?.recalled_at ? undefined : cached
       }
     } catch (error) {
-      emitter.emit(EMITTER_EVENTS.SHOW_TOAST, {
-        variant: 'destructive',
-        description: handleHTTPError(error).message
-      })
+      failure = error
     }
-    staleConversationUUIDs.add(conversationUUID)
-    const isCurrent = conversation.data?.uuid === conversationUUID && isViewingConversation(conversationUUID)
-    if (isCurrent) await fetchMessages(conversationUUID)
-    if (!isCurrent || !staleConversationUUIDs.has(conversationUUID)) messages.pending.delete(messageUUID)
-    return messages.data.getAllPagesMessages(conversationUUID).find(message => message.uuid === messageUUID)
+    // A page already in flight may predate the incoming message. Let it settle
+    // before deciding whether a fresh read is still needed.
+    const load = activeMessageLoad
+    if (load?.uuid === conversationUUID && (messages.fetching || messages.fetchingLatest)) await load.request
+    if (!messages.data.hasMessage(conversationUUID, messageUUID)) {
+      staleConversationUUIDs.add(conversationUUID)
+      if (conversation.data?.uuid === conversationUUID && isViewingConversation(conversationUUID)) {
+        await refreshOpenMessages(conversationUUID)
+      }
+    }
+    if (conversation.data?.uuid !== conversationUUID || !isViewingConversation(conversationUUID) ||
+        !staleConversationUUIDs.has(conversationUUID)) {
+      messages.pending.delete(messageUUID)
+    }
+    const recovered = messages.data.getAllPagesMessages(conversationUUID).find(message => message.uuid === messageUUID)
+    if (!recovered && failure && isViewingConversation(conversationUUID) && (linked || !isTransientHTTPError(failure))) {
+      const result = handleHTTPError(failure)
+      if (!result.canceled) emitter.emit(EMITTER_EVENTS.SHOW_TOAST, { variant: 'destructive', description: result.message })
+    }
+    return recovered
   }
 
   async function deleteMessage (conversationUUID, messageUUID) {
@@ -777,9 +826,7 @@ export const useConversationStore = defineStore('conversation', () => {
       if (conversations.data.length === 0) {
         conversations.errorMessage = handleHTTPError(error).message
         conversations.total = 0
-        const transient = ['ERR_NETWORK', 'ECONNABORTED', 'ETIMEDOUT'].includes(error.code) ||
-          [502, 503, 504].includes(error.response?.status)
-        if (transient && !conversations.initialized && navigator.onLine !== false) {
+        if (isTransientHTTPError(error) && !conversations.initialized && navigator.onLine !== false) {
           // The regular inbox poll is two minutes apart. Retry a failed cold read once.
           initialListRetry = setTimeout(() => {
             if (isInboxVisible() && navigator.onLine !== false) {

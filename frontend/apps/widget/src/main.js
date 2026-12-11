@@ -4,6 +4,7 @@ import { createI18n } from 'vue-i18n'
 import App from './App.vue'
 import api from './api/index.js'
 import { resolveLanguage } from './utils/language.js'
+import { setHTTPErrorTranslator } from '@shared-ui/utils/http.js'
 import '@shared-ui/assets/styles/main.scss'
 
 async function initWidget () {
@@ -46,6 +47,7 @@ async function initWidget () {
         }
 
         const i18n = createI18n(i18nConfig)
+        setHTTPErrorTranslator(i18n.global.t)
         if (isImageViewer) {
             const { default: WidgetImageViewer } = await import('./components/WidgetImageViewer.vue')
             createApp(WidgetImageViewer).use(i18n).mount('#app')

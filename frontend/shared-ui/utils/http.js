@@ -1,37 +1,52 @@
-/**
- * Handle Axios http error response
- * @param {any} error - Axios error
- * @returns Readable error object
- */
-function handleHTTPError (error) {
-  let resp = {
+let translate
+
+export function setHTTPErrorTranslator (translator) {
+  translate = translator
+}
+
+function message (key, fallback, params) {
+  const text = translate?.(key, params)
+  return text && text !== key ? text : fallback
+}
+
+function isCanceled (error) {
+  return error?.code === 'ERR_CANCELED' || error?.name === 'CanceledError' || error?.name === 'AbortError'
+}
+
+function isTimeout (error) {
+  return error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT'
+}
+
+export function isTransientHTTPError (error) {
+  if (isCanceled(error)) return false
+  if (error?.response) return [408, 502, 503, 504].includes(error.response.status)
+  return isTimeout(error) || error?.code === 'ERR_NETWORK' || Boolean(error?.request)
+}
+
+export function handleHTTPError (error) {
+  const resp = {
     status: 'error',
-    message: 'Unknown error',
+    message: '',
     error_type: 'GeneralException',
     data: null,
-    status_code: null
+    status_code: error?.response?.status ?? null
   }
-  // Request was cancelled by an AbortController Return
-  // empty message so toast emitters that read .message show nothing.
-  if (error?.code === 'ERR_CANCELED' || error?.name === 'CanceledError') {
-    return { ...resp, message: '', canceled: true }
-  }
-  // Response received from the server.
-  if (error.response && error.response.data) {
-    if (error.response.data.error_type) {
-      resp = error.response.data
-    } else if (error.response.data.message) {
-      resp.message = error.response.data.message
+  if (isCanceled(error)) return { ...resp, canceled: true }
+
+  if (error?.response) {
+    const { data, status } = error.response
+    resp.message = data?.message || message('http.requestFailed', `Request failed (HTTP ${status}).`, { status })
+    if (data?.error_type) return { ...resp, ...data, message: resp.message, status_code: status }
+  } else if (isTransientHTTPError(error)) {
+    if (globalThis.navigator?.onLine === false) {
+      resp.message = message('http.offline', 'Your device is offline.')
+    } else if (isTimeout(error)) {
+      resp.message = message('http.timeout', 'The server took too long to respond.')
+    } else {
+      resp.message = message('http.noResponse', 'No response received from the server.')
     }
-    resp.status_code = error.response.status
-  } else if (error.request) {
-    resp.message = 'No response from server. Check if you are still connected to internet.'
-  } else if (error.message) {
-    resp.message = error.message
   } else {
-    resp.message = 'Error setting up the request'
+    resp.message = error?.message || message('http.setupFailed', 'Could not start the request.')
   }
   return resp
 }
-
-export { handleHTTPError }
