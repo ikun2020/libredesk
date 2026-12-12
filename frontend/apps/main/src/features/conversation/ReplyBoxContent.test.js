@@ -121,6 +121,16 @@ afterEach(() => {
 })
 
 describe('reply editor focus', () => {
+  it('recognizes focus in the text editor only', async () => {
+    await mount()
+    const editor = host.querySelector('[contenteditable]')
+    expect(instance.hasEditorFocus()).toBe(false)
+    editor.focus()
+    expect(instance.hasEditorFocus()).toBe(true)
+    editor.blur()
+    expect(instance.hasEditorFocus()).toBe(false)
+  })
+
   it('allows explicit focus on a touch device without automatically focusing on mount', async () => {
     await mount({ touch: true })
     expect(editorFocus).not.toHaveBeenCalled()

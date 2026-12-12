@@ -55,9 +55,10 @@ vi.mock('./ReplyBoxContent.vue', async () => ({
     emits: ['send'],
     props: ['isSending'],
     setup(props, { expose, emit }) {
-      expose({ focus })
+      const input = ref(null)
+      expose({ focus, hasEditorFocus: () => input.value === document.activeElement })
       return () => h('button', {
-        'data-testid': 'reply-content', 'data-sending': props.isSending, onClick: () => emit('send')
+        ref: input, 'data-testid': 'reply-content', 'data-sending': props.isSending, onClick: () => emit('send')
       })
     }
   }
@@ -131,7 +132,7 @@ afterEach(() => {
 })
 
 describe('pending replies', () => {
-  const sendSlowReply = async () => {
+  const sendSlowReply = async (fromEditor = true) => {
     let succeed, fail
     sendMessage.mockImplementationOnce(() => new Promise((resolve, reject) => {
       succeed = resolve
@@ -141,12 +142,39 @@ describe('pending replies', () => {
     draftHtml.value = '<p>Sending</p>'
     draftText.value = 'Sending'
     await nextTick()
+    focus.mockClear()
+    if (fromEditor) composer().focus()
     composer().click()
     await nextTick()
     expect(composer().dataset.sending).toBe('true')
+    // jsdom does not move focus to the body when inert is applied.
+    composer().blur()
     expect(beginDraftSend).toHaveBeenCalledExactlyOnceWith('conversation-1', 'reply')
     return { succeed, fail }
   }
+
+  it('restores keyboard focus once the reply editor is unlocked', async () => {
+    const { succeed } = await sendSlowReply()
+    expect(focus).not.toHaveBeenCalled()
+    succeed({})
+    await vi.waitFor(() => expect(focus).toHaveBeenCalledOnce())
+    expect(composer().dataset.sending).toBe('false')
+  })
+
+  it.each(['another input', 'click elsewhere', 'button send', 'route change'])(
+    'does not take focus after a slow send and %s', async action => {
+      const { succeed } = await sendSlowReply(action !== 'button send')
+      const outside = document.createElement('input')
+      host.append(outside)
+      if (action === 'another input') outside.focus()
+      if (action === 'click elsewhere') host.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+      if (action === 'route change') route.params.uuid = 'conversation-2'
+      succeed({})
+      await vi.waitFor(() => expect(composer().dataset.sending).toBe('false'))
+      expect(focus).not.toHaveBeenCalled()
+      if (action === 'another input') expect(document.activeElement).toBe(outside)
+    }
+  )
 
   it('preserves the draft and unlocks the editor if delivery fails', async () => {
     const { fail } = await sendSlowReply()
@@ -157,6 +185,7 @@ describe('pending replies', () => {
     await vi.waitFor(() => expect(composer().dataset.sending).toBe('false'))
     expect(finishDraftSend).not.toHaveBeenCalled()
     expect(draftHtml.value).toBe('<p>Sending</p>')
+    expect(focus).toHaveBeenCalledOnce()
   })
 
   it.each(['private note', 'other conversation'])('leaves the %s editable during a slow reply', async other => {
@@ -170,6 +199,7 @@ describe('pending replies', () => {
     succeed({})
     await vi.waitFor(() => expect(finishDraftSend).toHaveBeenCalledOnce())
     expect(conversationStore.resetMacro).not.toHaveBeenCalled()
+    expect(focus).not.toHaveBeenCalled()
     expect(draftHtml.value).toBe('<p>Next draft</p>')
   })
 })

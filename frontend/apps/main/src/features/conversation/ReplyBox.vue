@@ -561,10 +561,24 @@ const attachmentCount = computed(() => mediaFiles.value.length + uploadingFiles.
 const processSend = async (...args) => {
   if (isSending.value || isDraftLoading.value) return
   const key = currentDraftKey.value
+  // Making the editor inert drops its focus. Remember keyboard sends before
+  // submitReply can also close the fullscreen editor and mount the inline one.
+  let restoreFocus = !isTouchPrimary.value && activeContentRef()?.hasEditorFocus()
+  const cancelRestore = () => { restoreFocus = false }
+  if (restoreFocus) document.addEventListener('pointerdown', cancelRestore, true)
   try {
     await submitReply(...args)
   } finally {
-    pendingSends.value.delete(key)
+    document.removeEventListener('pointerdown', cancelRestore, true)
+    const wasSending = pendingSends.value.delete(key)
+    if (wasSending && restoreFocus) {
+      await nextTick()
+      if (key === currentDraftKey.value && isReplyConversationCurrent.value &&
+          !isSending.value && !isDraftLoading.value && !isTouchPrimary.value &&
+          document.activeElement === document.body && !document.hidden) {
+        activeContentRef()?.focus()
+      }
+    }
   }
 }
 

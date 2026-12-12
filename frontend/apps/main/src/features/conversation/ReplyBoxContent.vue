@@ -587,6 +587,7 @@ watch(
     // when a draft finishes loading or the reply mode changes.
     if (
       isTouchPrimary.value ||
+      props.isSending ||
       props.isDraftLoading ||
       document.activeElement?.matches('input, textarea')
     ) return
@@ -599,7 +600,9 @@ watch(
 const focus = () => {
   editorRef.value?.focus()
 }
-defineExpose({ focus })
+const hasEditorFocus = () => editorRef.value?.$el?.contains(document.activeElement) &&
+  document.activeElement.matches('[contenteditable="true"]')
+defineExpose({ focus, hasEditorFocus })
 </script>
 
 <style scoped>

@@ -107,21 +107,41 @@ describe('Reply composer on touch screens', () => {
     })
   }
 
-  it('sends a desktop reply with Enter and keeps Shift+Enter for a newline', () => {
+  it('keeps desktop focus after Enter, sends once per reply and uses Shift+Enter for a newline', () => {
     openConversation('fine')
-    cy.intercept('POST', `**/conversations/${conversationUuid}/messages`).as('sendReply')
+    let release
+    cy.intercept('POST', `**/conversations/${conversationUuid}/messages`, (req) => {
+      if (!release) req.continue(() => new Cypress.Promise(resolve => { release = resolve }))
+    }).as('sendReply')
     editor().type('First line{shift+enter}Second line')
     editor().find('br').should('exist')
     cy.get('@sendReply.all').should('have.length', 0)
 
     editor().type('{enter}')
+    // Repeat Enter before the real first response reaches the composer.
+    cy.wrap(null).should(() => expect(release).to.be.a('function'))
+    cy.window().then((win) => {
+      win.document.activeElement.dispatchEvent(new win.KeyboardEvent('keydown', {
+        key: 'Enter', code: 'Enter', keyCode: 13, repeat: true, bubbles: true, cancelable: true
+      }))
+    })
+    cy.get('@sendReply.all').should('have.length', 1)
+    cy.then(() => release())
     cy.wait('@sendReply').then(({ request, response }) => {
       expect(response.statusCode).to.eq(200)
       expect(request.body.message).to.include('First line<br>Second line')
       expect(request.body.private).to.eq(false)
     })
     cy.get('@sendReply.all').should('have.length', 1)
-    editor().should('have.text', '')
+    // Calling editor().type() here could silently focus a blurred editor.
+    editor().should('have.text', '').and('have.focus')
+    cy.focused().type('Follow-up without clicking{enter}')
+    cy.wait('@sendReply').then(({ request, response }) => {
+      expect(response.statusCode).to.eq(200)
+      expect(request.body.message).to.include('Follow-up without clicking').and.not.include('First line')
+    })
+    cy.get('@sendReply.all').should('have.length', 2)
+    editor().should('have.text', '').and('have.focus')
   })
 
   for (const { name, width, height, minimized } of [
