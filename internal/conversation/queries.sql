@@ -494,6 +494,7 @@ SELECT
 FROM conversation_messages m
 JOIN conversations c ON c.id = m.conversation_id
 JOIN inboxes inb ON inb.id = c.inbox_id
+JOIN users contact ON contact.id = c.contact_id AND contact.deleted_at IS NULL
 JOIN users u ON u.id = m.sender_id
 WHERE c.contact_id = $1
   AND c.inbox_id = $2

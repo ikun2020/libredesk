@@ -114,4 +114,11 @@ func TestDismissContactReplyPreviewPreservesLaterRepliesAndReadState(t *testing.
 		t.Fatal(err)
 	}
 	check(second.ID, 0, foreign.UUID)
+
+	if _, err := db.Exec("UPDATE users SET deleted_at = NOW() WHERE id = $1", contact); err != nil {
+		t.Fatal(err)
+	}
+	if messages, err := manager.GetContactUnreadPreviewMessages(contact, inbox, 3); err != nil || len(messages) != 0 {
+		t.Fatalf("deleted contact received previews: %v, %v", messages, err)
+	}
 }

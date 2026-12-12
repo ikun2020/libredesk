@@ -635,15 +635,20 @@ func handleGetConversations(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, app.i18n.T("globals.messages.somethingWentWrong"), nil, envelope.GeneralError)
 	}
 
+	unreadMessages, err := app.conversation.GetContactUnreadPreviewMessages(contactID, inbox.ID, 3)
+	if err != nil {
+		return sendErrorEnvelope(r, err)
+	}
+	r.RequestCtx.Response.Header.Set("Cache-Control", "private, no-store")
+	if string(r.RequestCtx.QueryArgs().Peek("unread_only")) == "1" {
+		return r.SendEnvelope(widgetUnreadSummaries(unreadMessages))
+	}
+
 	// Fetch conversations for the contact and convert to ChatConversation format.
 	chatConversations, err := app.conversation.GetContactChatConversations(contactID, inbox.ID)
 	if err != nil {
 		app.lo.Error("error fetching conversations for contact", "contact_id", contactID, "error", err)
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, app.i18n.T("globals.messages.somethingWentWrong"), nil, envelope.GeneralError)
-	}
-	unreadMessages, err := app.conversation.GetContactUnreadPreviewMessages(contactID, inbox.ID, 3)
-	if err != nil {
-		return sendErrorEnvelope(r, err)
 	}
 	for _, message := range unreadMessages {
 		for i := range chatConversations {
@@ -655,6 +660,43 @@ func handleGetConversations(r *fastglue.Request) error {
 	}
 
 	return r.SendEnvelope(chatConversations)
+}
+
+// The badge needs only the three newest eligible replies across all conversations.
+type widgetUnreadSummary struct {
+	UUID     string           `json:"uuid"`
+	Count    int              `json:"notification_unread_message_count"`
+	Messages []map[string]any `json:"unread_messages"`
+}
+
+func widgetUnreadSummaries(messages []cmodels.ChatMessage) []widgetUnreadSummary {
+	result := make([]widgetUnreadSummary, 0, len(messages))
+	positions := make(map[string]int, len(messages))
+	for _, m := range messages {
+		i, ok := positions[m.ConversationUUID]
+		if !ok {
+			i = len(result)
+			positions[m.ConversationUUID] = i
+			result = append(result, widgetUnreadSummary{UUID: m.ConversationUUID})
+		}
+		item := map[string]any{
+			"id": m.ID, "uuid": m.UUID, "created_at": m.CreatedAt,
+			"text_content": m.TextContent, "content_type": m.ContentType,
+			"author": map[string]any{
+				"type": m.Author.Type, "first_name": m.Author.FirstName,
+				"last_name": m.Author.LastName, "avatar_url": m.Author.AvatarURL,
+			},
+		}
+		if m.TextContent == "" && m.ContentType == cmodels.ContentTypeText {
+			item["content"] = m.Content
+		}
+		if len(m.Attachments) > 0 {
+			item["has_attachment"] = true
+		}
+		result[i].Messages = append(result[i].Messages, item)
+		result[i].Count++
+	}
+	return result
 }
 
 // handleChatSendMessage sends a message in a chat conversation
