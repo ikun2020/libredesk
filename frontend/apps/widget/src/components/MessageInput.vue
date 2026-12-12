@@ -19,7 +19,8 @@
         @drop="handleDrop"
       >
         <!-- Textarea Container -->
-        <div class="p-2" @mousedown.self="keepTextareaFocused" @click.self="focusTextarea">
+        <div class="relative p-2" @mousedown.self="keepTextareaFocused" @click.self="focusTextarea">
+          <!-- A zero-width placeholder tracks the native value, including IME composition. -->
           <Textarea
             v-model="newMessage"
             @keydown="handleKeydown"
@@ -27,13 +28,19 @@
             @paste="handlePaste"
             :data-clipboard-image-preview="fileUploadEnabled ? '' : undefined"
             :aria-label="$t('globals.terms.typeMessage')"
-            :placeholder="$t('globals.terms.typeMessage')"
+            placeholder="&#8203;"
             :disabled="sendMode === 'composer' || isUploading"
             maxlength="10000"
-            class="w-full max-h-32 resize-none border-0 bg-transparent focus:ring-0 focus:outline-none focus-visible:ring-0 p-0 shadow-none"
+            class="peer w-full max-h-32 resize-none border-0 bg-transparent focus:ring-0 focus:outline-none focus-visible:ring-0 p-0 shadow-none"
             style="min-height: 20px; height: 20px"
             ref="messageInput"
           ></Textarea>
+          <span
+            aria-hidden="true"
+            class="pointer-events-none absolute inset-x-2 top-2 hidden select-none truncate text-base text-muted-foreground peer-placeholder-shown:block peer-disabled:opacity-50 sm:text-sm [.mobile_&]:text-[16px]"
+          >
+            {{ $t('globals.terms.typeMessage') }}
+          </span>
         </div>
 
         <AttachmentDraftPreview
@@ -313,6 +320,8 @@ const handleTyping = () => {
 
 // Handle Enter vs Shift+Enter for new lines
 const handleKeydown = (event) => {
+  // Enter confirms an IME candidate. Safari can clear isComposing before keydown.
+  if (event.isComposing || event.keyCode === 229) return
   if (event.key === 'Enter' && !event.shiftKey && !attachment.value) {
     event.preventDefault()
     sendMessage()

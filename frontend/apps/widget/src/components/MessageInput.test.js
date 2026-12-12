@@ -182,6 +182,42 @@ it('retains the first attachment when refresh has already opened the same verifi
 })
 
 describe('composer focus', () => {
+  it('keeps the visible prompt out of the editable value and labels the textarea', async () => {
+    await mount()
+    const textarea = host.querySelector('textarea')
+    expect(textarea.value).toBe('')
+    expect(textarea.placeholder).toBe('\u200b')
+    expect(textarea.getAttribute('aria-label')).toBe('globals.terms.typeMessage')
+    const prompt = textarea.nextElementSibling
+    expect(prompt.textContent.trim()).toBe('globals.terms.typeMessage')
+    expect(prompt.getAttribute('aria-hidden')).toBe('true')
+  })
+
+  it.each([{ isComposing: true }, { isComposing: false, keyCode: 229 }])(
+    'leaves Enter to the IME during composition (%o) and sends the confirmed text on the next Enter',
+    async ime => {
+      chat.currentConversation = { uuid: 'original' }
+      chat.drafts = { original: '你好' }
+      await mount()
+      const textarea = host.querySelector('textarea')
+      const enter = (options = {}) => textarea.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Enter', bubbles: true, cancelable: true, ...options
+      }))
+      expect(enter(ime)).toBe(true)
+      await settle()
+      expect(api.sendChatMessage).not.toHaveBeenCalled()
+      expect(textarea.value).toBe('你好')
+      textarea.value = '你好，请问'
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+      await settle()
+      expect(enter({ shiftKey: true })).toBe(true)
+      expect(enter()).toBe(false)
+      await settle()
+      expect(api.sendChatMessage).toHaveBeenCalledExactlyOnceWith('original', { message: '你好，请问' })
+      expect(textarea.value).toBe('')
+    }
+  )
+
   const press = (target, button = 0) =>
     target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button }))
 
