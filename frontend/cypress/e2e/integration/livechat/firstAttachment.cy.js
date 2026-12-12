@@ -22,6 +22,13 @@ const textFile = (fileName = 'first-file.txt', contents = 'First attachment from
 const selectFile = (file) =>
   cy.widgetBody().find('input[type="file"]').selectFile(file, { force: true })
 
+const uploadedImage = (name) =>
+  cy.widgetBody().find(`[data-message-uuid] button[aria-label="${name}"] img`)
+    .should('be.visible').and(($image) => {
+      expect($image[0].naturalWidth).to.be.greaterThan(0)
+      expect($image[0].naturalHeight).to.be.greaterThan(0)
+    })
+
 const screenshotTransfer = (win, base64, name) => {
   const data = new win.DataTransfer()
   const bytes = new win.Uint8Array(Cypress.Buffer.from(base64, 'base64'))
@@ -116,7 +123,7 @@ describe('Live chat first-message attachments', () => {
       expect(response.body.data.session_token).to.be.a('string').and.not.be.empty
       uuid = response.body.data.conversation.uuid
     })
-    cy.widgetBody().find('[data-message-uuid] img[alt="launcher-logo.png"]').should('be.visible')
+    uploadedImage('launcher-logo.png')
     cy.widgetBody().find('textarea').should('have.value', draft)
     cy.then(() => incomingMessages(uuid)).then((messages) => {
       expect(messages, 'no dummy opening text message').to.have.length(1)
@@ -136,7 +143,7 @@ describe('Live chat first-message attachments', () => {
     cy.widgetLauncher().click()
     cy.widgetBody().contains('[role="tab"]', 'Messages').click()
     cy.widgetBody().contains('button', draft).click()
-    cy.widgetBody().find('[data-message-uuid] img[alt="launcher-logo.png"]').should('be.visible')
+    uploadedImage('launcher-logo.png')
 
     selectFile(textFile('follow-up.txt'))
     cy.wait('@uploadFollowUp').its('response.statusCode').should('eq', 200)
@@ -212,7 +219,7 @@ describe('Live chat first-message attachments', () => {
       expect(response.statusCode).to.eq(200)
       uuid = response.body.data.conversation.uuid
     })
-    cy.widgetBody().find('[data-message-uuid] img[alt="first-screenshot.png"]').should('be.visible')
+    uploadedImage('first-screenshot.png')
     cy.widgetBody().find('img[src^="blob:"]').should('not.exist')
 
     cy.readFile('../static/public/launcher-logo.png', 'base64').then((base64) => {
@@ -238,8 +245,7 @@ describe('Live chat first-message attachments', () => {
     cy.get('@sendPastedFollowUp.all').should('have.length', 0)
     cy.widgetBody().find('button[aria-label="Send"]').click()
     cy.wait('@sendPastedFollowUp').its('response.statusCode').should('eq', 200)
-    cy.widgetBody().find('[data-message-uuid] img[alt="follow-up-screenshot.png"]')
-      .closest('[data-message-uuid]').should('contain.text', caption)
+    uploadedImage('follow-up-screenshot.png').closest('[data-message-uuid]').should('contain.text', caption)
     cy.get('@sendText.all').should('have.length', 0)
     cy.then(() => incomingMessages(uuid)).then((messages) => {
       expect(messages).to.have.length(2)

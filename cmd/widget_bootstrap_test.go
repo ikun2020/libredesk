@@ -2,6 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -112,10 +116,99 @@ func TestWidgetIndexBootstrap(t *testing.T) {
 			if bootstrap.Language != tc.wantLanguage || bootstrap.Messages["globals.terms.typeMessage"] != tc.wantMessage {
 				t.Errorf("language = %q, prompt = %q, want %q and %q", bootstrap.Language, bootstrap.Messages["globals.terms.typeMessage"], tc.wantLanguage, tc.wantMessage)
 			}
+			if len(bootstrap.Messages) != len(widgetMessageKeys) || bootstrap.Messages["widget.addCampaign"] != "" {
+				t.Errorf("expected only visitor messages, got %d keys", len(bootstrap.Messages))
+			}
 			slices.Sort(bootstrap.LanguageCodes)
 			if !slices.Equal(bootstrap.LanguageCodes, tc.wantCodes) {
 				t.Errorf("language codes = %v, want %v", bootstrap.LanguageCodes, tc.wantCodes)
 			}
+		})
+	}
+}
+
+func TestWidgetLanguageKeys(t *testing.T) {
+	raw, err := os.ReadFile("../i18n/en-US.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var defaults map[string]string
+	if err := json.Unmarshal(raw, &defaults); err != nil {
+		t.Fatal(err)
+	}
+	// Match translated string literals even when passed through a prop, a
+	// computed value, a status table, or the shared HTTP error translator.
+	literal := regexp.MustCompile(`(\b(?:t|message)\(\s*)?["'\x60]([a-zA-Z]\w*(?:\.[a-zA-Z_]\w*)+)["'\x60]`)
+	for _, root := range []string{"../frontend/apps/widget/src", "../frontend/shared-ui"} {
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if entry.IsDir() || strings.Contains(entry.Name(), ".test.") ||
+				!slices.Contains([]string{".vue", ".js", ".ts"}, filepath.Ext(path)) {
+				return nil
+			}
+			src, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			for _, match := range literal.FindAllStringSubmatch(string(src), -1) {
+				key := match[2]
+				if match[1] == "" && defaults[key] == "" {
+					continue // Ordinary expressions in Vue attributes.
+				}
+				if strings.HasSuffix(root, "shared-ui") && strings.HasPrefix(key, "account.") {
+					continue // Account editor controls are never used in the widget.
+				}
+				if defaults[key] == "" || !slices.Contains(widgetMessageKeys, key) {
+					t.Errorf("%s: missing widget translation %q", path, key)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestWidgetLanguagesPreserveFallback(t *testing.T) {
+	files, err := stuffbin.NewLocalFS("/", "../i18n:i18n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := newValidatorTestApp(t)
+	app.fs = files
+	langs, err := availableLanguages(app)
+	if err != nil || len(langs) < 2 {
+		t.Fatalf("available languages = %v, error = %v", langs, err)
+	}
+	for _, lang := range langs {
+		t.Run(lang.Code, func(t *testing.T) {
+			data, err := widgetLangJSON(app, lang.Code)
+			if err != nil {
+				t.Fatal(err)
+			}
+			full, err := i18nLangJSON(app, lang.Code)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var selected, all map[string]string
+			if err := json.Unmarshal(data, &selected); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(full, &all); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range widgetMessageKeys {
+				if selected[key] == "" || selected[key] != all[key] {
+					t.Errorf("widget message %q = %q, want %q", key, selected[key], all[key])
+				}
+			}
+			if len(data) >= len(full)/4 || all["widget.addCampaign"] == "" || selected["widget.addCampaign"] != "" {
+				t.Errorf("widget/admin language packs not separated: %d/%d bytes", len(data), len(full))
+			}
+			t.Logf("widget language pack %d bytes, full pack %d bytes", len(data), len(full))
 		})
 	}
 }

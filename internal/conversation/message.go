@@ -79,9 +79,6 @@ type previousMessageRow struct {
 // Run starts a pool of worker goroutines to handle message dispatching via inbox's channel and processes incoming messages. It scans for
 // pending outgoing messages at the specified read interval and pushes them to the outgoing queue to be sent.
 func (m *Manager) Run(ctx context.Context, incomingQWorkers, outgoingQWorkers, scanInterval time.Duration) {
-	dbScanner := time.NewTicker(scanInterval)
-	defer dbScanner.Stop()
-
 	for range outgoingQWorkers {
 		m.wg.Add(1)
 		go func() {
@@ -97,26 +94,58 @@ func (m *Manager) Run(ctx context.Context, incomingQWorkers, outgoingQWorkers, s
 		}()
 	}
 
-	// Scan pending outgoing messages and send them.
+	// A commit wakes the scanner immediately. Periodic scans also pick up
+	// rows from external writers or a restart, without polling at 20 Hz idle.
+	delay := scanInterval
+	dbScanner := time.NewTimer(0)
+	defer dbScanner.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-m.outgoingWake:
 		case <-dbScanner.C:
-			pendingMessages := []models.Message{}
-			processingConversationIDs := m.getOutgoingProcessingConversationIDs()
+		}
+		if m.scanOutgoing(ctx) {
+			delay = scanInterval
+		} else {
+			delay = min(delay*2, max(scanInterval, 5*time.Second))
+		}
+		dbScanner.Reset(delay)
+	}
+}
 
-			if err := m.q.GetOutgoingPendingMessages.Select(&pendingMessages, pq.Array(processingConversationIDs)); err != nil {
-				m.lo.Error("error fetching pending messages from db", "error", err)
-				continue
-			}
+func (m *Manager) wakeOutgoing() {
+	select {
+	case m.outgoingWake <- struct{}{}:
+	default:
+	}
+}
 
-			for _, message := range pendingMessages {
-				m.outgoingProcessingMessages.Store(message.ID, message.ConversationID)
-				m.outgoingMessageQueue <- message
-			}
+func (m *Manager) scanOutgoing(ctx context.Context) bool {
+	limit := min(100, max(1, cap(m.outgoingMessageQueue)-len(m.outgoingMessageQueue)))
+	var pending []models.Message
+	if err := m.q.GetOutgoingPendingMessages.SelectContext(ctx, &pending, pq.Array(m.getOutgoingProcessingConversationIDs()), limit); err != nil {
+		if ctx.Err() == nil {
+			m.lo.Error("error fetching pending messages from db", "error", err)
+		}
+		return false
+	}
+	m.closedMu.RLock()
+	defer m.closedMu.RUnlock()
+	if m.closed {
+		return false
+	}
+	for _, message := range pending {
+		m.outgoingProcessingMessages.Store(message.ID, message.ConversationID)
+		select {
+		case m.outgoingMessageQueue <- message:
+		default:
+			m.outgoingProcessingMessages.Delete(message.ID)
+			return true
 		}
 	}
+	return len(pending) != 0
 }
 
 // Close signals the Manager to stop processing messages, closes channels,
@@ -162,21 +191,73 @@ func (m *Manager) MessageSenderWorker(ctx context.Context) {
 	}
 }
 
-// GetAIConversationMessages excludes private messages, surveys and continuity emails before counting and pagination.
+// GetAIConversationMessages reads one extra eligible message to detect omitted history.
+// Total is a lower bound for AI callers. Normal message pagination still reports exact totals.
 func (m *Manager) GetAIConversationMessages(conversationUUID string, page, pageSize int) ([]models.Message, int, error) {
-	private := false
-	return m.getConversationMessages(conversationUUID, page, pageSize, &private, []string{models.MessageIncoming, models.MessageOutgoing}, true, false)
+	pageSize = min(max(pageSize, 0), maxMessagesPerPage)
+	offset := (max(page, 1) - 1) * pageSize
+	query := fmt.Sprintf(m.q.GetMessages, "0", "", "LIMIT $6 OFFSET $7")
+	var messages []models.Message
+	if err := m.db.Select(&messages, query, conversationUUID, false, pq.StringArray{models.MessageIncoming, models.MessageOutgoing}, true, false, pageSize+1, offset); err != nil {
+		m.lo.Error("error fetching AI conversation messages", "conversation_uuid", conversationUUID, "error", err)
+		return nil, pageSize, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
+	}
+	total := offset + len(messages)
+	if len(messages) > pageSize {
+		messages = messages[:pageSize]
+	}
+	for i := range messages {
+		messages[i].Total = total
+	}
+	return messages, pageSize, nil
+}
+
+// Serialize only the short claim step across instances. A manual retry can
+// put an older message back at the front between scanning and claiming. The
+// second statement sees the preceding claimant's committed dispatch marker.
+func (m *Manager) claimOutgoing(message models.Message) (string, error) {
+	tx, err := m.db.Beginx()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("SELECT id FROM conversations WHERE id = $1 FOR NO KEY UPDATE", message.ConversationID); err != nil {
+		return "", err
+	}
+	var attempt string
+	if err := tx.Stmtx(m.q.ClaimOutgoingMessage).Get(&attempt, message.ID, message.UpdatedAt); err != nil {
+		return "", err
+	}
+	return attempt, tx.Commit()
 }
 
 // sendOutgoingMessage sends an outgoing message.
 func (m *Manager) sendOutgoingMessage(message models.Message) {
-	defer m.outgoingProcessingMessages.Delete(message.ID)
+	attempt, err := m.claimOutgoing(message)
+	defer func() {
+		m.outgoingProcessingMessages.Delete(message.ID)
+		// A follow-up may have been queued while this conversation was excluded.
+		if attempt != "" {
+			m.wakeOutgoing()
+		}
+	}()
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			m.lo.Error("error claiming outgoing message", "message_uuid", message.UUID, "error", err)
+		}
+		return
+	}
+	if attempt == "" {
+		m.lo.Error("delivery uncertain after interrupted dispatch, manual review required", "message_uuid", message.UUID)
+		m.broadcastDeliveryStatus(message.UUID, models.MessageStatusFailed, true)
+		return
+	}
 
 	// Helper function to handle errors
 	handleError := func(err error, errorMsg string) bool {
 		if err != nil {
 			m.lo.Error(errorMsg, "error", err, "message_id", message.ID, "message_uuid", message.UUID, "conversation_uuid", message.ConversationUUID, "inbox_id", message.InboxID)
-			m.UpdateMessageStatus(message.UUID, models.MessageStatusFailed)
+			m.finishDelivery(message.UUID, models.MessageStatusFailed, attempt)
 			return true
 		}
 		return false
@@ -252,7 +333,9 @@ func (m *Manager) sendOutgoingMessage(message models.Message) {
 		m.lo.Info("outgoing message accepted by channel", "message_uuid", message.UUID, "conversation_uuid", message.ConversationUUID, "inbox_id", message.InboxID, "channel", inb.Channel())
 	}
 	// Update status as sent.
-	m.UpdateMessageStatus(message.UUID, models.MessageStatusSent)
+	if !m.finishDelivery(message.UUID, models.MessageStatusSent, attempt) {
+		return
+	}
 
 	// Skip system user replies since we only update timestamps and SLA for human replies.
 	systemUser, err := m.userStore.GetSystemUser()
@@ -462,21 +545,33 @@ func (m *Manager) signAttachmentURLs(att *attachment.Attachment) {
 	}
 }
 
-// UpdateMessageStatus updates the status of a message.
-func (m *Manager) UpdateMessageStatus(messageUUID string, status string) error {
-	res, err := m.q.UpdateMessageStatus.Exec(status, messageUUID)
-	if err != nil {
-		m.lo.Error("error updating message status", "message_uuid", messageUUID, "error", err)
-		return err
+// A failed status write must never re-enter the transport. The persisted
+// attempt also fences a delayed completion from an earlier manual retry.
+func (m *Manager) finishDelivery(messageUUID, status, attempt string) bool {
+	for _, delay := range []time.Duration{0, 100 * time.Millisecond, 500 * time.Millisecond, 2 * time.Second} {
+		time.Sleep(delay)
+		res, err := m.q.UpdateMessageStatus.Exec(status, messageUUID, attempt)
+		if err != nil {
+			m.lo.Error("error persisting delivery status", "message_uuid", messageUUID, "status", status, "error", err)
+			continue
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			m.broadcastDeliveryStatus(messageUUID, status, false)
+			return true
+		}
+		return false
 	}
-	// The sent-onto-failed guard can make this a no-op. A status that wasn't applied must not be broadcast.
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil
-	}
+	return false
+}
 
+func (m *Manager) broadcastDeliveryStatus(messageUUID, status string, uncertain bool) {
 	// Broadcast message status update to all conversation subscribers.
 	conversationUUID, _ := m.getConversationUUIDFromMessageUUID(messageUUID)
-	m.BroadcastMessageUpdate(conversationUUID, messageUUID, map[string]any{"status": status})
+	fields := map[string]any{"status": status}
+	if uncertain {
+		fields["delivery_uncertain"] = true
+	}
+	m.BroadcastMessageUpdate(conversationUUID, messageUUID, fields)
 
 	// Trigger webhook for message update.
 	if message, err := m.GetMessage(messageUUID); err != nil {
@@ -484,8 +579,6 @@ func (m *Manager) UpdateMessageStatus(messageUUID string, status string) error {
 	} else {
 		m.webhookStore.TriggerEvent(wmodels.EventMessageUpdated, message)
 	}
-
-	return nil
 }
 
 func (m *Manager) UpdateMessageSourceID(messageUUID, sourceID string) error {
@@ -563,13 +656,18 @@ func (m *Manager) GetReopenableConversationForContact(contactID, inboxID, window
 	return row.ID, row.UUID, nil
 }
 
-func (m *Manager) MarkMessageAsPending(uuid string) error {
-	if _, err := m.q.MarkMessagePendingForRetry.Exec(uuid); err != nil {
+func (m *Manager) MarkMessageAsPending(uuid string, failedAt time.Time) error {
+	res, err := m.q.MarkMessagePendingForRetry.Exec(uuid, failedAt)
+	if err != nil {
 		m.lo.Error("error marking message as pending", "uuid", uuid, "error", err)
 		return envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.errorSendingMessage"), nil)
 	}
+	if affected, err := res.RowsAffected(); err != nil || affected != 1 {
+		return envelope.NewError(envelope.InputError, m.i18n.T("globals.messages.badRequest"), nil)
+	}
 	conversationUUID, _ := m.getConversationUUIDFromMessageUUID(uuid)
 	m.BroadcastMessageUpdate(conversationUUID, uuid, map[string]any{"status": models.MessageStatusPending})
+	m.wakeOutgoing()
 	return nil
 }
 
@@ -653,6 +751,17 @@ func (m *Manager) CreateContactMessage(media []mmodels.Media, contactID int, con
 
 // QueueReply queues a reply message in a conversation.
 func (m *Manager) QueueReply(media []mmodels.Media, inboxID, senderID, contactID int, conversationUUID, content string, to, cc, bcc []string, sendFrom string, metaMap map[string]interface{}) (models.Message, error) {
+	message, err := m.prepareReply(media, inboxID, senderID, contactID, conversationUUID, content, to, cc, bcc, sendFrom, metaMap)
+	if err != nil {
+		return models.Message{}, err
+	}
+	if err := m.InsertMessage(&message); err != nil {
+		return models.Message{}, err
+	}
+	return message, nil
+}
+
+func (m *Manager) prepareReply(media []mmodels.Media, inboxID, senderID, contactID int, conversationUUID, content string, to, cc, bcc []string, sendFrom string, metaMap map[string]interface{}) (models.Message, error) {
 	var (
 		message = models.Message{}
 	)
@@ -730,7 +839,6 @@ func (m *Manager) QueueReply(media []mmodels.Media, inboxID, senderID, contactID
 		return models.Message{}, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
 
-	// Insert the message into the database
 	message = models.Message{
 		ConversationUUID:  conversationUUID,
 		SenderID:          senderID,
@@ -745,9 +853,6 @@ func (m *Manager) QueueReply(media []mmodels.Media, inboxID, senderID, contactID
 		SourceID:          null.NewString(sourceID, sourceID != ""),
 		MessageReceiverID: contactID,
 		Meta:              metaJSON,
-	}
-	if err := m.InsertMessage(&message); err != nil {
-		return models.Message{}, err
 	}
 	return message, nil
 }
@@ -815,6 +920,9 @@ func (m *Manager) InsertMessageTx(tx *sqlx.Tx, message *models.Message) ([]strin
 
 // AfterMessageInsert runs the post-commit side effects of a message insert: participant, last message and broadcast.
 func (m *Manager) AfterMessageInsert(message *models.Message, inlineUUIDs []string) {
+	if message.Type == models.MessageOutgoing && !message.Private && message.Status == models.MessageStatusPending {
+		defer m.wakeOutgoing()
+	}
 	if message.Type == models.MessageIncoming {
 		m.lo.Info("incoming message stored", "message_uuid", message.UUID, "conversation_uuid", message.ConversationUUID, "inbox_id", message.InboxID, "source_id", message.SourceID.String)
 	}

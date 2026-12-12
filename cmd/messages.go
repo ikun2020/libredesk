@@ -6,6 +6,7 @@ import (
 
 	amodels "github.com/abhinavxd/libredesk/internal/auth/models"
 	authzModels "github.com/abhinavxd/libredesk/internal/authz/models"
+	"github.com/abhinavxd/libredesk/internal/conversation"
 	cmodels "github.com/abhinavxd/libredesk/internal/conversation/models"
 	"github.com/abhinavxd/libredesk/internal/envelope"
 	umodels "github.com/abhinavxd/libredesk/internal/user/models"
@@ -67,7 +68,17 @@ func handleGetMessages(r *fastglue.Request) error {
 		return sendErrorEnvelope(r, envelope.NewError(envelope.PermissionError, "Permission denied", nil))
 	}
 
-	messages, pageSize, err := app.conversation.GetAgentConversationMessages(uuid, page, pageSize, private, msgTypes)
+	// Opt in only for the unfiltered agent timeline. Public API callers retain
+	// exact totals and offset pagination.
+	args := r.RequestCtx.QueryArgs()
+	window := args.GetBool("cursor") && private == nil && len(msgTypes) == 0
+	var messages []cmodels.Message
+	var more bool
+	if window {
+		messages, more, err = app.conversation.MessageWindow(uuid, args.GetUintOrZero("before_id"), pageSize, nil, nil, true)
+	} else {
+		messages, pageSize, err = app.conversation.GetAgentConversationMessages(uuid, page, pageSize, private, msgTypes)
+	}
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
@@ -93,6 +104,18 @@ func handleGetMessages(r *fastglue.Request) error {
 		}
 	}
 
+	if window {
+		changes, err := app.conversation.PublicMessageChanges(uuid, args.GetUintOrZero("sync_from_id"), false)
+		if err != nil {
+			return sendErrorEnvelope(r, err)
+		}
+		return r.SendEnvelope(struct {
+			Results        []cmodels.Message             `json:"results"`
+			Page           int                           `json:"page"`
+			HasMore        bool                          `json:"has_more"`
+			MessageChanges *[]conversation.MessageChange `json:"message_changes,omitempty"`
+		}{messages, page, more, changes})
+	}
 	return r.SendEnvelope(envelope.PageResults{
 		Total:      total,
 		Results:    messages,
@@ -179,7 +202,7 @@ func handleRetryMessage(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, app.i18n.T("globals.messages.badRequest"), nil, envelope.InputError)
 	}
 
-	if err = app.conversation.MarkMessageAsPending(uuid); err != nil {
+	if err = app.conversation.MarkMessageAsPending(uuid, msg.UpdatedAt); err != nil {
 		return sendErrorEnvelope(r, err)
 	}
 	return r.SendEnvelope(true)

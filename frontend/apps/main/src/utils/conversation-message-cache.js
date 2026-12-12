@@ -8,32 +8,63 @@ export default class MessageCache {
         this.recentConvs = []
     }
 
-    addMessages (convId, messages, page, totalPages) {
+    // A reconnect can fill a gap in several requests. Make each batch visible
+    // immediately, without moving the history cursor or committing a partial sync.
+    mergeMessages (convId, messages) {
         const conv = this._getOrCreateConversation(convId)
-        const uniqueMsgs = []
         let changed = false
-        const known = new Set(this._allMessages(convId).map(message => message.uuid))
         for (const message of messages) {
             if (message.edited_at || message.recalled_at) {
                 changed = this.applyPublicMessageUpdate(convId, message) || changed
             }
-            if (known.has(message.uuid)) continue
-            known.add(message.uuid)
+            const cached = conv.byUUID.get(message.uuid)
+            if (cached) {
+                // Staff history replay can contain a note deleted while offline.
+                // A stale page must never bring back its text or files.
+                if (message.private && message.meta?.deleted_at && !cached.meta?.deleted_at) {
+                    Object.assign(cached, message, { attachments: [] })
+                    changed = true
+                }
+                continue
+            }
             const update = conv.publicUpdates.get(message.uuid)
-            uniqueMsgs.push(update ? { ...message, ...update } : message)
+            conv.byUUID.set(message.uuid, update ? { ...message, ...update } : message)
+            changed = true
         }
+        return changed
+    }
 
-        if (page >= conv.lastFetchedPage && messages.length > 0) {
-            conv.historyTail = messages.at(-1).uuid
+    addMessages (convId, messages, page, totalPages) {
+        const changed = this.mergeMessages(convId, messages)
+        this.setHistoryPage(convId, page, totalPages, messages.at(-1))
+        if (page === 1) this.setHistoryHead(convId, messages[0])
+        return changed
+    }
+
+    setHistoryPage (convId, page, totalPages, last) {
+        const conv = this.cache.get(convId)
+        if (!conv) return
+        if (page >= conv.lastFetchedPage && last) {
+            conv.historyTail = last.uuid
+            conv.beforeID = last.id
         }
         conv.lastFetchedPage = Math.max(page, conv.lastFetchedPage)
         conv.hasMore = totalPages > conv.lastFetchedPage
-        conv.totalPages = totalPages
-        conv.pages.set(page, [...(conv.pages.get(page) || []), ...uniqueMsgs])
-        if (page === 1) {
-            conv.latestFetchedAt = Math.max(0, ...messages.map(message => Date.parse(message.created_at) || 0))
-        }
-        return changed || uniqueMsgs.length > 0
+    }
+
+    setHistoryHead (convId, message) {
+        const conv = this.cache.get(convId)
+        if (!conv) return
+        conv.head = message && { id: message.id, created_at: message.created_at }
+        conv.latestFetchedAt = Date.parse(message?.created_at) || 0
+    }
+
+    getHistoryHead (convId) {
+        return this.cache.get(convId)?.head
+    }
+
+    getBeforeID (convId) {
+        return this.cache.get(convId)?.beforeID
     }
 
     purgeConversation (convId) {
@@ -45,7 +76,7 @@ export default class MessageCache {
     }
 
     getMessage (convId, msgId) {
-        return this._allMessages(convId).find(m => m.uuid === msgId)
+        return this.cache.get(convId)?.byUUID.get(msgId)
     }
 
     addMessage (convId, message) {
@@ -54,11 +85,7 @@ export default class MessageCache {
         if (message.edited_at || message.recalled_at) this.applyPublicMessageUpdate(convId, message)
         const update = conv.publicUpdates.get(message.uuid)
         const entry = update ? { ...message, ...update } : message
-        if (!conv.pages.has(1)) {
-            conv.pages.set(1, [entry])
-        } else {
-            conv.pages.get(1).push(entry)
-        }
+        conv.byUUID.set(entry.uuid, entry)
     }
 
     getAllPagesMessages (convId) {
@@ -111,14 +138,7 @@ export default class MessageCache {
     }
 
     removeMessage (convId, msgId) {
-        const conv = this.cache.get(convId)
-        if (!conv) return
-        conv.pages.forEach(msgs => {
-            const msgIndex = msgs.findIndex(m => m.uuid === msgId)
-            if (msgIndex !== -1) {
-                msgs.splice(msgIndex, 1)
-            }
-        })
+        this.cache.get(convId)?.byUUID.delete(msgId)
     }
 
     hasMore (convId) {
@@ -157,9 +177,8 @@ export default class MessageCache {
     _getOrCreateConversation (convId) {
         if (!this.cache.has(convId)) {
             this.cache.set(convId, {
-                pages: new Map(),
+                byUUID: new Map(),
                 publicUpdates: new Map(),
-                totalPages: 0,
                 lastFetchedPage: 0,
                 hasMore: false,
             })
@@ -171,15 +190,18 @@ export default class MessageCache {
     _allMessages (convId) {
         const conv = this.cache.get(convId)
         if (!conv) return []
-        return Array.from(conv.pages.values()).flat()
+        return Array.from(conv.byUUID.values())
     }
 
     _updateMessageBy (convId, msgId, mutate) {
         const conv = this.cache.get(convId)
         if (!conv) return
-        conv.pages.forEach(msgs => {
-            const msg = msgs.find(m => m.uuid === msgId)
-            if (msg) mutate(msg)
-        })
+        const msg = conv.byUUID.get(msgId)
+        if (!msg) return
+        mutate(msg)
+        if (msg.uuid !== msgId) {
+            conv.byUUID.delete(msgId)
+            conv.byUUID.set(msg.uuid, msg)
+        }
     }
 }

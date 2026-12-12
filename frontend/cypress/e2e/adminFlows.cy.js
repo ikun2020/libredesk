@@ -38,11 +38,16 @@ describe('Admin setup and outgoing conversation', () => {
     cy.get('input[name="name"]').type(inboxName)
     cy.get('input[name="from"]').type(fromAddress)
 
+    // Keep even the dummy IMAP connection local to the test runner.
+    cy.get('input[name="imap.host"]').clear()
+    cy.get('input[name="imap.host"]').type('127.0.0.1')
     cy.get('input[name="imap.username"]').type('cypress')
     cy.get('input[name="imap.password"]').type('cypress')
 
-    cy.get('input[name="smtp.host"]').clear().type(smtpHost)
-    cy.get('input[name="smtp.port"]').clear().type(smtpPort)
+    cy.get('input[name="smtp.host"]').clear()
+    cy.get('input[name="smtp.host"]').type(smtpHost)
+    cy.get('input[name="smtp.port"]').clear()
+    cy.get('input[name="smtp.port"]').type(smtpPort)
     cy.get('input[name="smtp.username"]').type('cypress')
     cy.get('input[name="smtp.password"]').type('cypress')
     cy.toggleEmailInboxAdvanced('smtp')
@@ -106,9 +111,8 @@ describe('Admin setup and outgoing conversation', () => {
     // Radix Select options render in a portal outside the dialog.
     cy.get('[role="option"]').contains(inboxName).click()
 
-    cy.get('[role="dialog"]')
-      .find('.tiptap.ProseMirror')
-      .click()
+    cy.get('[role="dialog"]').find('.tiptap.ProseMirror').click()
+    cy.get('[role="dialog"]').find('.tiptap.ProseMirror')
       .type('Hello, this is an automated outgoing conversation.')
     cy.get('[role="dialog"]').find('button[type="submit"]:visible').click()
 
@@ -132,7 +136,8 @@ describe('Admin setup and outgoing conversation', () => {
     cy.get('input[placeholder="Email addresses separated by comma"]')
       .first()
       .should('not.have.value', '')
-    cy.get('.tiptap.ProseMirror').first().click().type(replyBody)
+    cy.get('.tiptap.ProseMirror').first().click()
+    cy.get('.tiptap.ProseMirror').first().type(replyBody)
     cy.contains('button', /^Send$/).click() // exact: avoid the adjacent "Send and set status" split button
 
     cy.wait('@sendReply').its('response.statusCode').should('eq', 200)
@@ -141,17 +146,20 @@ describe('Admin setup and outgoing conversation', () => {
     // Outgoing mail is dispatched asynchronously; poll MailHog until it shows up.
     // Only runs in CI where MAILHOG_URL is set.
     if (mailhogUrl) {
-      const findInMailHog = (attempt = 0) => {
+      const pollIntervalMs = 500
+      const findInMailHog = (remainingMs = 15000) => {
         cy.request(`${mailhogUrl}/api/v2/messages`).then((res) => {
-          const delivered = (res.body.items || []).some((m) =>
+          const delivered = (res.body.items || []).filter((m) =>
             JSON.stringify(m).includes(contactEmail)
           )
-          if (delivered) return
-          if (attempt >= 15) {
-            throw new Error(`Email to ${contactEmail} not found in MailHog`)
+          // Both the initial outgoing message and the new reply must arrive.
+          if (delivered.length >= 2) return
+          if (remainingMs <= 0) {
+            throw new Error(`Expected two emails to ${contactEmail}, got ${delivered.length}`)
           }
-          cy.wait(1000)
-          findInMailHog(attempt + 1)
+          // eslint-disable-next-line cypress/no-unnecessary-waiting -- rate-limit polling of the external SMTP sink
+          cy.wait(pollIntervalMs)
+          findInMailHog(remainingMs - pollIntervalMs)
         })
       }
       findInMailHog()
@@ -162,23 +170,28 @@ describe('Admin setup and outgoing conversation', () => {
 describe('Recovering a stale route after deployment', () => {
   it('reloads a missing route chunk once and opens the requested page', () => {
     let loads = 0
+    let missingPath
     cy.login()
     cy.viewport(1280, 800)
-    cy.on('window:before:load', () => { loads++ })
+    cy.then(() => {
+      cy.on('window:before:load', () => { loads++ })
+    })
     cy.on('uncaught:exception', (error) => {
       if (error.message.includes('Failed to fetch dynamically imported module:') &&
-          error.message.includes('/assets/WebhookList-')) return false
+          missingPath && error.message.includes(missingPath)) return false
     })
-    cy.intercept({ method: 'GET', url: '**/assets/WebhookList-*.js', times: 1 }, {
-      statusCode: 404, body: '', headers: { 'content-type': 'text/javascript' }
-    }).as('missingRouteChunk')
-    cy.visit('/admin/conversations/tags')
-    cy.contains('button', /^Integrations$/).click()
-    cy.get('a[href="/admin/webhooks"]').first().scrollIntoView()
-    cy.get('a[href="/admin/webhooks"]').first().click()
-    cy.wait('@missingRouteChunk').its('response.statusCode').should('eq', 404)
-    cy.location('pathname').should('eq', '/admin/webhooks')
+    cy.visit('/admin/webhooks')
     cy.contains('button', 'New webhook').should('be.visible')
+    // The build may combine several small views into a single chunk. Only
+    // intercept scripts after the list has loaded and before opening the form.
+    cy.intercept({ method: 'GET', url: '**/assets/*.js', times: 1 }, (req) => {
+      missingPath = new URL(req.url).pathname
+      req.reply({ statusCode: 404, body: '', headers: { 'content-type': 'text/javascript' } })
+    }).as('missingRouteChunk')
+    cy.contains('button', 'New webhook').click()
+    cy.wait('@missingRouteChunk').its('response.statusCode').should('eq', 404)
+    cy.location('pathname').should('eq', '/admin/webhooks/new')
+    cy.get('form.webhook-form input[type="url"]').should('be.visible')
     cy.window().should((win) => {
       expect(loads).to.eq(2)
       expect(win.sessionStorage.getItem('libredesk:preload-reload')).to.eq(null)

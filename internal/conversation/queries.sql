@@ -328,10 +328,26 @@ WHERE
 
 
 -- name: get-conversations-created-after
+-- Only the fields used by automation.evaluateRule for time triggers.
 SELECT
     c.id,
-    c.uuid
+    c.uuid,
+    c.created_at,
+    c.first_reply_at,
+    c.last_reply_at,
+    c.resolved_at,
+    c.last_resolved_at,
+    c.status_id,
+    c.priority_id,
+    c.assigned_user_id,
+    c.assigned_team_id,
+    c.inbox_id,
+    c.subject,
+    c.last_message,
+    ct.email AS "contact.email",
+    ct.custom_attributes AS "contact.custom_attributes"
 FROM conversations c
+JOIN users ct ON ct.id = c.contact_id
 WHERE c.created_at > $1 AND c.id > $2
 ORDER BY c.id
 LIMIT $3;
@@ -1209,17 +1225,41 @@ SELECT
 FROM conversation_messages m
 INNER JOIN conversations c ON c.id = m.conversation_id
 WHERE m.status = 'pending' AND m.type = 'outgoing' AND m.private = false
+AND (m.meta->>'_dispatch' IS NULL OR m.updated_at < NOW() - INTERVAL '10 minutes')
 AND NOT (m.conversation_id = ANY($1::INT[]))
-AND NOT EXISTS (
+AND (m.meta->>'_dispatch' IS NOT NULL OR NOT EXISTS (
     SELECT 1
     FROM conversation_messages earlier
     WHERE earlier.conversation_id = m.conversation_id
       AND earlier.status = 'pending'
       AND earlier.type = 'outgoing'
       AND earlier.private = false
-      AND earlier.id < m.id
-)
+      AND (earlier.id < m.id OR (earlier.id <> m.id AND earlier.meta->>'_dispatch' IS NOT NULL))
+))
 ORDER BY m.id
+LIMIT $2
+
+-- name: claim-outgoing-message
+-- Compare the version that was queued. A worker from another instance, or
+-- an older worker retained across a manual retry, must not send this copy.
+-- An abandoned attempt has an unknown transport outcome. Fail it for manual
+-- review instead of resending a potentially accepted email.
+UPDATE conversation_messages m
+SET status = CASE WHEN meta->>'_dispatch' IS NULL THEN status ELSE 'failed'::message_status END,
+    meta = CASE WHEN meta->>'_dispatch' IS NULL
+                THEN (CASE WHEN jsonb_typeof(meta) = 'object' THEN meta ELSE '{}'::jsonb END)
+                     || jsonb_build_object('_dispatch', gen_random_uuid())
+                ELSE (meta - '_dispatch') || '{"delivery_uncertain":true}'::jsonb END,
+    updated_at = statement_timestamp()
+WHERE id = $1 AND updated_at = $2 AND status = 'pending' AND type = 'outgoing' AND NOT private
+  AND (meta->>'_dispatch' IS NULL OR updated_at < NOW() - INTERVAL '10 minutes')
+  AND (meta->>'_dispatch' IS NOT NULL OR NOT EXISTS (
+      SELECT 1 FROM conversation_messages other
+      WHERE other.conversation_id = m.conversation_id AND other.id <> m.id
+        AND other.status = 'pending' AND other.type = 'outgoing' AND NOT other.private
+        AND (other.id < m.id OR other.meta->>'_dispatch' IS NOT NULL)
+  ))
+RETURNING COALESCE(meta->>'_dispatch', '')
 
 -- name: get-csat-messages
 SELECT m.uuid, m.meta, c.uuid AS conversation_uuid
@@ -1244,7 +1284,7 @@ SELECT
     m.private,
     m.sender_type,
     m.sender_id,
-    m.meta,
+    CASE WHEN m.meta->>'_dispatch' IS NULL THEN m.meta ELSE m.meta - '_dispatch' END AS meta,
     c.uuid as conversation_uuid,
     u.id AS "author.id",
     u.first_name AS "author.first_name",
@@ -1296,7 +1336,7 @@ SELECT
    m.private,
    m.sender_id,
    m.sender_type,
-   m.meta,
+   CASE WHEN m.meta->>'_dispatch' IS NULL THEN m.meta ELSE m.meta - '_dispatch' END AS meta,
    $1::uuid AS conversation_uuid,
    u.id AS "author.id",
    u.first_name AS "author.first_name",
@@ -1361,8 +1401,8 @@ FROM conversation_messages
 WHERE source_id = ANY($1::text []);
 
 -- name: update-message-status
-UPDATE conversation_messages SET status = $1::message_status, updated_at = NOW()
-WHERE uuid = $2 AND NOT ($1 = 'sent' AND status = 'failed');
+UPDATE conversation_messages SET status = $1::message_status, updated_at = NOW(), meta = meta - '_dispatch'
+WHERE uuid = $2 AND meta->>'_dispatch' = $3 AND NOT ($1 = 'sent' AND status = 'failed');
 
 -- name: mark-message-pending-for-retry
 -- Keeping the old wamid or provider_status would let a late webhook re-fail the retried row.
@@ -1372,11 +1412,11 @@ SET status = 'pending',
     meta = COALESCE(m.meta, '{}'::jsonb)
              - 'provider_status' - 'provider_status_updated_at' - 'provider_sent_at'
              - 'provider_delivered_at' - 'provider_read_at' - 'provider_failed_at'
-             - 'provider_failure_reason',
+             - 'provider_failure_reason' - '_dispatch' - 'delivery_uncertain',
     updated_at = NOW()
 FROM conversations c
 JOIN inboxes inb ON inb.id = c.inbox_id
-WHERE m.uuid = $1 AND c.id = m.conversation_id AND m.status IN ('failed', 'sent');
+WHERE m.uuid = $1 AND c.id = m.conversation_id AND m.status = 'failed' AND m.updated_at = $2;
 
 -- name: update-message-source-id
 UPDATE conversation_messages SET source_id = $1 WHERE id = $2;
@@ -1391,7 +1431,7 @@ SET meta = COALESCE(m.meta, '{}'::jsonb) || $2::jsonb,
 FROM conversations c
 WHERE m.uuid = $1
   AND c.id = m.conversation_id
-RETURNING m.uuid, c.uuid AS conversation_uuid, m.meta;
+RETURNING m.uuid, c.uuid AS conversation_uuid, m.meta - '_dispatch' AS meta;
 
 -- name: apply-whatsapp-message-status
 -- Meta guard is monotonic (rank order) and sticky on failure. The enum status only guards against un-failing a failed message.
@@ -1416,7 +1456,7 @@ SET status = CASE WHEN m.status != 'failed' THEN $2::message_status ELSE m.statu
 FROM conversations c
 WHERE m.source_id = $1
   AND c.id = m.conversation_id
-RETURNING m.uuid, c.uuid AS conversation_uuid, m.status, m.meta;
+RETURNING m.uuid, c.uuid AS conversation_uuid, m.status, m.meta - '_dispatch' AS meta;
 
 -- name: get-whatsapp-read-receipt-target
 SELECT cm.source_id, c.inbox_id
@@ -1664,3 +1704,14 @@ WHERE id = $1;
 
 -- name: assign-proactive-team
 UPDATE conversations SET assigned_team_id = NULLIF($2, 0) WHERE id = $1;
+
+-- name: lock-ai-conversation-for-reply
+-- Serialize an AI message insert against reassignment, resolution and reopening.
+SELECT c.id FROM conversations c
+WHERE c.uuid = $1 AND c.assigned_user_id = $2
+  AND c.contact_id = $3 AND c.inbox_id = $4
+  AND c.status_id IN (SELECT id FROM conversation_statuses WHERE category = 'open')
+  AND c.last_resolved_at IS NOT DISTINCT FROM $5::timestamptz
+  AND c.resolved_at IS NOT DISTINCT FROM $6::timestamptz
+  AND c.closed_at IS NOT DISTINCT FROM $7::timestamptz
+FOR UPDATE OF c;

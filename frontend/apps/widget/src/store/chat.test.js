@@ -25,6 +25,14 @@ const conversationResponse = (messages) => ({
 const messagePage = (messages, nextBeforeID = 0) => ({
   messages, has_more_messages: nextBeforeID > 0, next_before_id: nextBeforeID
 })
+const saved = id => ({ ...message(`msg-${id}`, first), id })
+const synced = (ids, nextBeforeID, changes = []) => {
+  const messages = ids.map(saved)
+  const response = conversationResponse(messages)
+  Object.assign(response.data.data, messagePage(messages, nextBeforeID), { message_changes: changes })
+  return response
+}
+const older = (ids, nextBeforeID = 0) => ({ data: { data: messagePage(ids.map(saved), nextBeforeID) } })
 
 let chat, original, latest
 beforeEach(() => {
@@ -263,4 +271,160 @@ test('refreshes already visible older pages to remove messages recalled while di
 
   expect(chat.getCurrentConversationMessages).toEqual([kept, latest])
   expect(chat.hasOlderMessages).toBe(false)
+})
+
+test('reconnect applies offline edits and recalls without downloading viewed pages or losing the cursor', async () => {
+  chat.replaceMessages([saved(8), saved(7)], messagePage([], 7))
+  api.getOlderChatMessages.mockResolvedValueOnce(older([6, 5], 5)).mockResolvedValueOnce(older([4, 3], 3))
+  await chat.loadOlderMessages()
+  await chat.loadOlderMessages()
+  api.getOlderChatMessages.mockClear()
+  const purge = vi.spyOn(chat.messageCache, 'purgeConversation')
+  api.getChatConversation.mockResolvedValueOnce(synced([9, 8], 8, [
+    { ...saved(4), content: 'edited offline', updated_at: edited, edited_at: edited },
+    { uuid: 'msg-3', updated_at: edited, recalled_at: edited },
+    { uuid: 'msg-6', conversation_uuid: 'different', recalled_at: edited },
+    { uuid: 'outside', updated_at: edited, edited_at: edited }
+  ]))
+
+  expect(await chat.loadConversation(conversationUUID, true, true)).toBe(true)
+  expect(api.getChatConversation).toHaveBeenCalledExactlyOnceWith(conversationUUID, 3)
+  expect(api.getOlderChatMessages).not.toHaveBeenCalled()
+  expect(purge).not.toHaveBeenCalled()
+  expect(chat.getCurrentConversationMessages.map(m => m.id)).toEqual([4, 5, 6, 7, 8, 9])
+  expect(chat.getCurrentConversationMessages[0]).toMatchObject({
+    content: 'edited offline', edited_at: edited, author: { type: 'agent' }
+  })
+  expect(chat.conversations[0].unread_message_count).toBe(2)
+  api.getOlderChatMessages.mockResolvedValueOnce(older([2, 1]))
+  await chat.loadOlderMessages()
+  expect(api.getOlderChatMessages).toHaveBeenCalledExactlyOnceWith(conversationUUID, 3)
+  expect(chat.hasOlderMessages).toBe(false)
+})
+
+test('fills only the gap to the last HTTP page even after its newest message was recalled and a live reply arrived', async () => {
+  chat.replaceMessages([saved(6), saved(5), saved(4)], messagePage([], 4))
+  chat.addMessageToConversation(conversationUUID, saved(10))
+  api.getChatConversation.mockResolvedValueOnce(synced([10, 9], 9, [
+    { uuid: 'msg-6', updated_at: edited, recalled_at: edited }
+  ]))
+  api.getOlderChatMessages.mockResolvedValueOnce(older([8, 7], 7)).mockResolvedValueOnce(older([5, 4], 4))
+
+  expect(await chat.loadConversation(conversationUUID, true, true)).toBe(true)
+  expect(api.getOlderChatMessages.mock.calls).toEqual([[conversationUUID, 9], [conversationUUID, 7]])
+  expect(chat.getCurrentConversationMessages.map(m => m.id)).toEqual([4, 5, 7, 8, 9, 10])
+  api.getChatConversation.mockResolvedValueOnce(synced([10, 9], 9))
+  await chat.loadConversation(conversationUUID, true, true)
+  expect(api.getOlderChatMessages).toHaveBeenCalledTimes(2)
+})
+
+test('switching identity during gap recovery discards the whole response and stops pagination', async () => {
+  chat.replaceMessages([saved(3), saved(2)], messagePage([], 2))
+  api.getChatConversation.mockResolvedValueOnce(synced([9, 8], 8))
+  let finish
+  api.getOlderChatMessages.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  const restoring = chat.loadConversation(conversationUUID, true, true)
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  chat.resetSession()
+  useUserStore().setSessionToken('different-token')
+  chat.setCurrentConversation({ uuid: 'new-chat' })
+  chat.replaceMessages([latest])
+  finish(older([7, 6], 6))
+
+  expect(await restoring).toBe(false)
+  expect(api.getOlderChatMessages).toHaveBeenCalledExactlyOnceWith(conversationUUID, 8)
+  expect(chat.messageCache.hasConversation(conversationUUID)).toBe(false)
+  expect(chat.getCurrentConversationMessages).toEqual([latest])
+})
+
+test('replays live changes only for the requested conversation while reconnect and older pages overlap', async () => {
+  chat.replaceMessages([saved(4), saved(3)], messagePage([], 3))
+  let detail, page
+  api.getChatConversation.mockImplementationOnce(() => new Promise(resolve => { detail = resolve }))
+  api.getOlderChatMessages.mockImplementationOnce(() => new Promise(resolve => { page = resolve }))
+  const refreshing = chat.loadConversation(conversationUUID, true, true)
+  const scrolling = chat.loadOlderMessages()
+  chat.addMessageToConversation('other', saved(20))
+  chat.addMessageToConversation(conversationUUID, saved(5))
+  chat.applyMessageUpdate({ ...saved(4), content: 'live', conversation_uuid: conversationUUID, updated_at: edited, edited_at: edited })
+  chat.applyMessageUpdate({ uuid: 'msg-2', conversation_uuid: conversationUUID, updated_at: edited, recalled_at: edited })
+  page(older([2, 1]))
+  expect(await scrolling).toBe(true)
+  detail(synced([4, 3], 3, [{ ...saved(4), content: 'stale', updated_at: outdated, edited_at: outdated }]))
+
+  expect(await refreshing).toBe(true)
+  expect(chat.getCurrentConversationMessages.map(m => m.id)).toEqual([1, 3, 4, 5])
+  expect(chat.getCurrentConversationMessages[2].content).toBe('live')
+  expect(chat.hasOlderMessages).toBe(false)
+  expect(api.getChatConversation).toHaveBeenCalledOnce()
+  expect(api.getOlderChatMessages).toHaveBeenCalledOnce()
+})
+
+test('text and image placeholders survive snapshots until acknowledged by permanent UUID', async () => {
+  const textID = chat.addPendingMessage(conversationUUID, 'hello', 'contact', 42)
+  const fileID = chat.addPendingMessage(conversationUUID, 'photo.png', 'contact', 42, [{ name: 'photo.png' }])
+  const text = { ...saved(3), author: { type: 'contact', id: 42 } }
+  const file = { ...saved(4), author: text.author, attachments: [{ name: 'photo.png' }] }
+  api.getChatConversation.mockResolvedValueOnce(conversationResponse([text, latest, original]))
+  await chat.loadConversation(conversationUUID, true, true)
+
+  expect(chat.messageCache.getMessage(conversationUUID, textID)).toMatchObject({ status: 'sending', content: 'hello' })
+  expect(chat.messageCache.getMessage(conversationUUID, fileID)).toMatchObject({ status: 'uploading', content: 'photo.png' })
+  chat.replaceMessage(conversationUUID, textID, text)
+  chat.messageCache.removeMessage(conversationUUID, fileID)
+  chat.replaceMessage(conversationUUID, fileID, file)
+  chat.addMessageToConversation(conversationUUID, file)
+  expect(chat.getCurrentConversationMessages).toHaveLength(4)
+  expect(chat.getCurrentConversationMessages.filter(m => m.uuid === text.uuid)).toEqual([text])
+  expect(chat.getCurrentConversationMessages.filter(m => m.uuid === file.uuid)).toEqual([file])
+})
+
+test('a send acknowledged before a stale snapshot returns survives without a second request', async () => {
+  const temp = chat.addPendingMessage(conversationUUID, 'hello', 'contact', 42)
+  const sent = { ...saved(4), author: { type: 'contact', id: 42 } }
+  let resolve
+  api.getChatConversation.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+  const loading = chat.loadConversation(conversationUUID, true, true)
+  chat.replaceMessage(conversationUUID, temp, sent)
+  const stale = conversationResponse([original])
+  stale.data.data.conversation.last_message = original
+  resolve(stale)
+
+  expect(await loading).toBe(true)
+  expect(chat.getCurrentConversationMessages).toEqual([original, sent])
+  expect(chat.conversations[0].last_message.uuid).toBe(sent.uuid)
+  expect(api.getChatConversation).toHaveBeenCalledOnce()
+})
+
+test('failed sends and acknowledgements from a previous identity never return on the next snapshot', async () => {
+  const failed = chat.addPendingMessage(conversationUUID, 'failed', 'visitor', 1)
+  chat.removeMessage(conversationUUID, failed)
+  chat.replaceMessages([original])
+  expect(chat.getCurrentConversationMessages).toEqual([original])
+  const old = chat.addPendingMessage(conversationUUID, 'private', 'visitor', 1)
+  chat.resetSession()
+  chat.setCurrentConversation({ uuid: conversationUUID })
+  const fresh = chat.addPendingMessage(conversationUUID, 'new', 'visitor', 2)
+  chat.replaceMessage(conversationUUID, old, saved(42))
+  api.getChatConversation.mockResolvedValueOnce(conversationResponse([]))
+  await chat.loadConversation(conversationUUID, true, true)
+  expect(chat.getCurrentConversationMessages.map(m => m.uuid)).toEqual([fresh])
+})
+
+test('a busy conversation cannot cause unbounded retries or overwrite another summary', async () => {
+  const other = { uuid: 'other', last_message: original }
+  const stale = { uuid: conversationUUID, last_message: original }
+  api.getChatConversations
+    .mockImplementationOnce(async () => {
+      chat.addMessageToConversation(conversationUUID, saved(3))
+      return { data: { data: [stale] } }
+    })
+    .mockImplementationOnce(async () => {
+      chat.addMessageToConversation(conversationUUID, saved(4))
+      return { data: { data: [stale, other] } }
+    })
+
+  expect(await chat.fetchConversations(true, true)).toBe(true)
+  expect(api.getChatConversations).toHaveBeenCalledTimes(2)
+  expect(chat.conversations.map(c => c.last_message.uuid)).toEqual(['msg-4', original.uuid])
 })

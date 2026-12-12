@@ -71,10 +71,10 @@ func TestInboxEmailAddresses(t *testing.T) {
 	_, err = mgr.Update(first.ID, makeInbox("Support pending", "support@example.com", "accounts@example.com"))
 	require.NoError(t, err)
 	var verificationToken string
-	var verificationStartedAt string
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT verification_token, verification_started_at::text FROM inbox_email_addresses WHERE inbox_id = $1 AND email = 'accounts@example.com'`, first.ID).Scan(&verificationToken, &verificationStartedAt))
+	var verificationStartedAt time.Time
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT verification_token, verification_started_at FROM inbox_email_addresses WHERE inbox_id = $1 AND email = 'accounts@example.com'`, first.ID).Scan(&verificationToken, &verificationStartedAt))
 	require.Equal(t, "pending-token", verificationToken)
-	require.Contains(t, verificationStartedAt, "2025-01-01 12:00:00")
+	require.Equal(t, time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC), verificationStartedAt.UTC())
 	_, err = db.ExecContext(ctx, `UPDATE inbox_email_addresses SET verification_status = 'pending', verification_token = 'old-token' WHERE inbox_id = $1 AND email = 'accounts@example.com'`, first.ID)
 	require.NoError(t, err)
 	require.NoError(t, mgr.CompleteAliasVerification(context.Background(), first.ID, "old-token", "accounts@example.com"))

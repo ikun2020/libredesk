@@ -12,28 +12,31 @@ import (
 	umodels "github.com/abhinavxd/libredesk/internal/user/models"
 )
 
+func (e *Engine) matchesRule(rule models.Rule, conversation cmodels.Conversation, previousValues map[string]string) bool {
+	e.lo.Debug("evaluating rules for conversation", "rule", rule, "conversation_id", conversation.ID)
+
+	if len(rule.Groups) > 2 {
+		e.lo.Warn("WARNING: more than 2 groups found for rules skipping evaluation")
+		return false
+	}
+
+	var groupEvalResults []bool
+	for idx, group := range rule.Groups {
+		if len(group.Rules) == 0 {
+			e.lo.Debug("no rules found in group, skipping rule group evaluation", "group_num", idx+1, "conversation_uuid", conversation.UUID)
+			continue
+		}
+		result := e.evaluateGroup(group.Rules, group.LogicalOp, conversation, previousValues)
+		e.lo.Debug("group rule evaluation complete", "logical_op", group.LogicalOp, "result", result, "conversation_uuid", conversation.UUID)
+		groupEvalResults = append(groupEvalResults, result)
+	}
+	return evaluateFinalResult(groupEvalResults, rule.GroupOperator)
+}
+
 // evalConversationRules evaluates a list of rules against a given conversation.
 func (e *Engine) evalConversationRules(rules []models.Rule, conversation cmodels.Conversation, previousValues map[string]string) {
 	for _, rule := range rules {
-		e.lo.Debug("evaluating rules for conversation", "rule", rule, "conversation_id", conversation.ID)
-
-		if len(rule.Groups) > 2 {
-			e.lo.Warn("WARNING: more than 2 groups found for rules skipping evaluation")
-			continue
-		}
-
-		var groupEvalResults []bool
-		for idx, group := range rule.Groups {
-			if len(group.Rules) == 0 {
-				e.lo.Debug("no rules found in group, skipping rule group evaluation", "group_num", idx+1, "conversation_uuid", conversation.UUID)
-				continue
-			}
-			result := e.evaluateGroup(group.Rules, group.LogicalOp, conversation, previousValues)
-			e.lo.Debug("group rule evaluation complete", "logical_op", group.LogicalOp, "result", result, "conversation_uuid", conversation.UUID)
-			groupEvalResults = append(groupEvalResults, result)
-		}
-
-		if evaluateFinalResult(groupEvalResults, rule.GroupOperator) {
+		if e.matchesRule(rule, conversation, previousValues) {
 			e.lo.Debug("all rules within groups evaluated successfully, executing actions", "conversation_uuid", conversation.UUID)
 			e.suppress(conversation.UUID)
 			for _, action := range rule.Actions {
@@ -49,7 +52,7 @@ func (e *Engine) evalConversationRules(rules []models.Rule, conversation cmodels
 				break
 			}
 		} else {
-			e.lo.Debug("rule evaluation failed, skipping actions", "group_eval_results", groupEvalResults, "conversation_uuid", conversation.UUID)
+			e.lo.Debug("rule evaluation failed, skipping actions", "conversation_uuid", conversation.UUID)
 		}
 	}
 }

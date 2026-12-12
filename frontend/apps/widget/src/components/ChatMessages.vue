@@ -40,8 +40,9 @@
           class="flex flex-col"
         >
           <div
-            v-for="{ message, groupWithPrev, groupWithNext } in messageRows"
+            v-for="{ message, groupWithPrev, groupWithNext, sizeKey } in messageRows"
             :key="message.uuid"
+            v-message-row-size="sizeKey"
             :data-message-uuid="message.uuid"
             :class="[
               'flex flex-col',
@@ -193,12 +194,13 @@
 
 <script setup>
 import { ref, computed, nextTick, watch, defineAsyncComponent, onBeforeUnmount, provide } from 'vue'
-import { useDocumentVisibility, useDebounceFn } from '@vueuse/core'
+import { useDocumentVisibility, useDebounceFn, useIntervalFn } from '@vueuse/core'
 import { useWidgetStore } from '@widget/store/widget.js'
 import { useChatStore } from '@widget/store/chat.js'
 import { useHelpStore } from '@widget/store/help.js'
 import { useUserStore } from '@widget/store/user.js'
-import { useRelativeTime } from '@widget/composables/useRelativeTime.js'
+import { getRelativeTime } from '@shared-ui/utils/datetime.js'
+import { messageRowSizeKey, useMessageRowSize } from '@shared-ui/composables/useMessageRowSize.js'
 import { useI18n } from 'vue-i18n'
 import WidgetMessageHtml from './WidgetMessageHtml.vue'
 import ScrollToBottomButton from '@shared-ui/components/ScrollToBottomButton'
@@ -256,6 +258,7 @@ onBeforeUnmount(imagePreviewCache.clear)
 const proactive = useProactiveStore()
 const messagesContainer = ref(null)
 const contentEl = ref(null)
+const vMessageRowSize = useMessageRowSize(contentEl)
 const unreadMessageUUIDs = ref(new Set())
 const unreadMessages = computed(() =>
   chatStore.getCurrentConversationMessages.filter((message) => unreadMessageUUIDs.value.has(message.uuid)).length
@@ -306,11 +309,12 @@ const canGroup = (a, b) => {
 }
 const messageRows = computed(() => {
   const messages = chatStore.getCurrentConversationMessages
-  return messages.map((message, index) => ({
-    message,
-    groupWithPrev: canGroup(messages[index - 1], message),
-    groupWithNext: canGroup(message, messages[index + 1])
-  }))
+  let groupWithNext = false
+  return messages.map((message, index) => {
+    const groupWithPrev = groupWithNext
+    groupWithNext = canGroup(message, messages[index + 1])
+    return { message, groupWithPrev, groupWithNext, sizeKey: messageRowSizeKey(message, index, messages.length) }
+  })
 })
 const suggestedReplyMessageUUID = computed(() => {
   const lastMessage = chatStore.getCurrentConversationLastMessage
@@ -328,10 +332,18 @@ const pendingHandoffMessageUUID = computed(() => {
   return lastMessage?.meta?.handoff_form_pending ? lastMessage.uuid : ''
 })
 
-const getMessageTime = (timestamp) => {
-  const relativeTime = useRelativeTime(new Date(timestamp)).value
-  return relativeTime === 'now' ? t('widget.justNow') : relativeTime
-}
+// One clock per list. Appending a message reuses the existing time labels.
+const now = ref(new Date())
+useIntervalFn(() => { now.value = new Date() }, 60000)
+const getMessageTime = computed(() => {
+  const at = now.value
+  const times = new Map()
+  return (timestamp) => {
+    if (!times.has(timestamp)) times.set(timestamp, getRelativeTime(new Date(timestamp), at))
+    const relativeTime = times.get(timestamp)
+    return relativeTime === 'now' ? t('widget.justNow') : relativeTime
+  }
+})
 
 const isQuotedTextVisible = (messageUuid) => {
   return quotedTextState.value[messageUuid] || false

@@ -9,6 +9,7 @@ import (
 	"github.com/abhinavxd/libredesk/internal/automation/models"
 	cmodels "github.com/abhinavxd/libredesk/internal/conversation/models"
 	"github.com/stretchr/testify/mock"
+	"github.com/volatiletech/null/v9"
 )
 
 func TestTimeTrigger_NoRules_SkipsFetch(t *testing.T) {
@@ -32,19 +33,18 @@ func TestTimeTrigger_PagesUntilShortBatch(t *testing.T) {
 	store.On("GetConversationsCreatedAfter", mock.MatchedBy(func(after time.Time) bool {
 		return after.Equal(cutoff)
 	}), timeTriggerBatchSize, timeTriggerBatchSize).Return(batch2, nil).Once()
-	store.On("GetConversation", 0, mock.Anything, "").Return(cmodels.Conversation{}, nil)
 
 	engine.handleTimeTrigger()
 
 	store.AssertExpectations(t)
-	store.AssertNumberOfCalls(t, "GetConversation", timeTriggerBatchSize+3)
+	store.AssertNumberOfCalls(t, "GetConversation", 0)
 }
 
 func TestTimeTrigger_EmptyBatch_StopsWithoutFetchingConversations(t *testing.T) {
 	store := &mockConversationStore{}
 	engine := timeTriggerEngine(store)
 
-	store.On("GetConversationsCreatedAfter", mock.Anything, 0, timeTriggerBatchSize).Return([]cmodels.ConversationRef{}, nil).Once()
+	store.On("GetConversationsCreatedAfter", mock.Anything, 0, timeTriggerBatchSize).Return([]cmodels.Conversation{}, nil).Once()
 
 	engine.handleTimeTrigger()
 
@@ -56,7 +56,7 @@ func TestTimeTrigger_FetchError_Stops(t *testing.T) {
 	store := &mockConversationStore{}
 	engine := timeTriggerEngine(store)
 
-	store.On("GetConversationsCreatedAfter", mock.Anything, 0, timeTriggerBatchSize).Return([]cmodels.ConversationRef{}, errors.New("db down")).Once()
+	store.On("GetConversationsCreatedAfter", mock.Anything, 0, timeTriggerBatchSize).Return([]cmodels.Conversation{}, errors.New("db down")).Once()
 
 	engine.handleTimeTrigger()
 
@@ -68,9 +68,20 @@ func TestTimeTrigger_ConversationFetchError_ContinuesBatch(t *testing.T) {
 	store := &mockConversationStore{}
 	engine := timeTriggerEngine(store)
 
-	store.On("GetConversationsCreatedAfter", mock.Anything, 0, timeTriggerBatchSize).Return(makeRefs(1, 2), nil).Once()
+	candidates := makeRefs(1, 4)
+	for i := range candidates {
+		if i != 2 {
+			candidates[i].LastMessage = null.StringFrom("优惠券")
+		}
+	}
+	fresh := candidates[3]
+	fresh.ReferenceNumber = "fresh details"
+	store.On("GetConversationsCreatedAfter", mock.Anything, 0, timeTriggerBatchSize).Return(candidates, nil).Once()
 	store.On("GetConversation", 0, "uuid-1", "").Return(cmodels.Conversation{}, errors.New("gone")).Once()
+	// Conversation 2 no longer matches. Conversation 3 never matched.
 	store.On("GetConversation", 0, "uuid-2", "").Return(cmodels.Conversation{}, nil).Once()
+	store.On("GetConversation", 0, "uuid-4", "").Return(fresh, nil).Once()
+	store.On("ApplyAction", engine.rules[0].Actions[0], fresh, mock.Anything).Return(nil).Once()
 
 	engine.handleTimeTrigger()
 
@@ -98,7 +109,7 @@ func TestTimeTriggerLookback(t *testing.T) {
 			var cutoff time.Time
 			store.On("GetConversationsCreatedAfter", mock.Anything, 0, timeTriggerBatchSize).
 				Run(func(args mock.Arguments) { cutoff = args.Get(0).(time.Time) }).
-				Return([]cmodels.ConversationRef{}, nil).Once()
+				Return([]cmodels.Conversation{}, nil).Once()
 
 			before := time.Now()
 			engine.handleTimeTrigger()
@@ -113,17 +124,17 @@ func TestTimeTriggerLookback(t *testing.T) {
 	}
 }
 
-func makeRefs(fromID, n int) []cmodels.ConversationRef {
-	refs := make([]cmodels.ConversationRef, 0, n)
+func makeRefs(fromID, n int) []cmodels.Conversation {
+	refs := make([]cmodels.Conversation, 0, n)
 	for i := range n {
 		id := fromID + i
-		refs = append(refs, cmodels.ConversationRef{ID: id, UUID: fmt.Sprintf("uuid-%d", id)})
+		refs = append(refs, cmodels.Conversation{ID: id, UUID: fmt.Sprintf("uuid-%d", id)})
 	}
 	return refs
 }
 
 func timeTriggerEngine(store *mockConversationStore) *Engine {
 	e := createTestEngine(store)
-	e.rules = []models.Rule{{Type: models.RuleTypeTimeTrigger}}
+	e.rules = []models.Rule{keywordReplyRule(models.RuleTypeTimeTrigger)}
 	return e
 }

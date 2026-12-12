@@ -48,6 +48,8 @@ type PaginationOptions struct {
 	PageSize int
 	OrderBy  string
 	Order    string
+	// StableConversationOrder breaks ties (including NULLs) in paged inbox lists.
+	StableConversationOrder bool
 	// Location is the IANA timezone date-only filters are resolved in; empty falls back to UTC.
 	Location string
 }
@@ -129,6 +131,9 @@ func BuildPaginatedQuery(baseQuery string, existingArgs []any, opts PaginationOp
 			return "", nil, fmt.Errorf("invalid order direction: %s", opts.Order)
 		}
 		query += fmt.Sprintf(" ORDER BY %s.%s %s NULLS LAST", model, field, order)
+		if opts.StableConversationOrder && opts.OrderBy != "conversations.id" {
+			query += ", conversations.id " + order
+		}
 	}
 
 	offset := (opts.Page - 1) * opts.PageSize

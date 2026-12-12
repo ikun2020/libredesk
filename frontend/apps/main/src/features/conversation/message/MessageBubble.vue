@@ -198,7 +198,8 @@
                 {{ t('conversation.sendStatusUnconfirmed') }}
               </span>
               <span v-if="message.status === 'failed'" class="text-xs text-destructive" role="status">
-                {{ t('globals.messages.errorSendingMessage') }}
+                {{ t((message.delivery_uncertain ?? message.meta?.delivery_uncertain)
+                  ? 'conversation.deliveryUncertain' : 'globals.messages.errorSendingMessage') }}
               </span>
               <Tooltip v-if="deliveryStatus">
                 <TooltipTrigger :aria-label="deliveryStatusLabel">

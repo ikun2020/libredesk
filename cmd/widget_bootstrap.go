@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/abhinavxd/libredesk/internal/inbox/channel/livechat"
 	"github.com/zerodha/fastglue"
@@ -12,6 +13,79 @@ import (
 )
 
 const widgetBootstrapTag = `<script id="widget-bootstrap" type="application/json">`
+
+// Include literal keys used by shared controls and the keys selected dynamically
+// for attachment previews, history, the start button and the image viewer.
+// TestWidgetLanguageKeys checks this list against frontend source files.
+var widgetMessageKeys = strings.Fields(`
+conversation.couldNotFetch conversation.downloadTranscript conversation.hideQuotedText
+conversation.imageOriginalError conversation.imageOriginalLoading conversation.imageOriginalTimeout
+conversation.imagePreviewError conversation.imagePreviewLoading conversation.imagePreviewTimeout
+conversation.imagePreviewUnavailable conversation.messageEdited conversation.showQuotedText
+conversation.viewOriginalImage
+
+globals.messages.addEmoji globals.messages.additionalFeedback globals.messages.articleCount
+globals.messages.attachFile globals.messages.backOnDayAt globals.messages.backTodayAt
+globals.messages.backTomorrowAt globals.messages.cancel globals.messages.clearSearch
+globals.messages.close globals.messages.closeChat globals.messages.connected
+globals.messages.connecting globals.messages.connectionFailedRefresh globals.messages.continueConversation
+globals.messages.currentlyOffline globals.messages.goBack globals.messages.helpLoadError
+globals.messages.maxLength globals.messages.moveDown globals.messages.moveUp
+globals.messages.noInternetConnection globals.messages.noMessagesYet globals.messages.noResultsFor
+globals.messages.noResultsFound globals.messages.notFound globals.messages.openChat
+globals.messages.openConversation globals.messages.pleaseRateConversation globals.messages.required
+globals.messages.save globals.messages.send globals.messages.sending globals.messages.sendUsMessage
+globals.messages.somethingWentWrong globals.messages.startNewConversation globals.messages.submitFeedback
+globals.messages.submitting globals.messages.thankYouFeedback globals.messages.uploading
+globals.messages.wellBeBack
+
+globals.terms.active globals.terms.attachment globals.terms.audio globals.terms.away
+globals.terms.collapse globals.terms.dismiss globals.terms.error globals.terms.excellent
+globals.terms.expand globals.terms.fair globals.terms.file globals.terms.good globals.terms.great
+globals.terms.help globals.terms.helpCenterArticle globals.terms.home globals.terms.image
+globals.terms.loading globals.terms.loadMore globals.terms.message globals.terms.more
+globals.terms.offline globals.terms.online globals.terms.phoneNumber globals.terms.poor
+globals.terms.remove globals.terms.select globals.terms.someone globals.terms.tellUsMore
+globals.terms.today globals.terms.tryAgain globals.terms.typeMessage globals.terms.video
+globals.terms.yesterday globals.terms.you
+
+helpCenter.poweredBy
+http.noResponse http.offline http.requestFailed http.setupFailed http.timeout
+imageLightbox.next imageLightbox.previous imageLightbox.resetZoom imageLightbox.rotateLeft
+imageLightbox.rotateRight imageLightbox.zoomIn imageLightbox.zoomOut
+validation.invalid validation.invalidEmail validation.invalidPhone validation.invalidUrl
+widget.automaticReply widget.conversationClosed widget.dismissPreviews widget.justNow
+widget.prechatForm.continueToHuman widget.prechatForm.startChat widget.searchArticles
+`)
+
+var widgetLanguageCache sync.Map
+
+func widgetLangJSON(app *App, lang string) ([]byte, error) {
+	// Cache only installed locales, never arbitrary tags from the host or browser.
+	code := matchLangFile(app.fs, lang)
+	if cached, ok := widgetLanguageCache.Load(code); ok {
+		return cached.([]byte), nil
+	}
+	// The regular pack already includes the default translations for missing keys.
+	full, err := i18nLangJSON(app, code)
+	if err != nil {
+		return nil, err
+	}
+	var messages map[string]string
+	if err := json.Unmarshal(full, &messages); err != nil {
+		return nil, err
+	}
+	selected := make(map[string]string, len(widgetMessageKeys))
+	for _, key := range widgetMessageKeys {
+		selected[key] = messages[key]
+	}
+	data, err := json.Marshal(selected)
+	if err != nil {
+		return nil, err
+	}
+	widgetLanguageCache.Store(code, data)
+	return data, nil
+}
 
 type widgetBootstrap struct {
 	Config        chatSettingsResponse `json:"config"`
@@ -55,8 +129,10 @@ func withWidgetBootstrap(r *fastglue.Request, html []byte, config livechat.Confi
 	if tag, err := language.All.Parse(strings.ReplaceAll(strings.TrimSpace(data.Language), "_", "-")); err == nil {
 		data.Language = tag.String()
 	}
-	if messages, err := i18nLangJSON(app, data.Language); err == nil {
+	if messages, err := widgetLangJSON(app, data.Language); err == nil {
 		data.Messages = messages
+	} else {
+		app.lo.Warn("error loading widget translations", "language", data.Language, "error", err)
 	}
 
 	// Marshal escapes HTML characters even inside the language pack, so a

@@ -3,6 +3,7 @@ import { computed, reactive, ref, watch, watchEffect } from 'vue'
 import { useRouter } from 'vue-router'
 import { handleHTTPError, isTransientHTTPError } from '@shared-ui/utils/http.js'
 import { retryConversationRead } from '@main/api/retry-conversation-read'
+import { compareMessageEditTimes } from '@shared-ui/utils/message-edits.js'
 import { TYPING_RECEIVE_TIMEOUT } from '@shared-ui/composables/useTypingIndicator.js'
 import { deepMerge } from '@shared-ui/utils/object.js'
 import { getContactDisplayName } from '@main/utils/contact-display-name'
@@ -38,8 +39,18 @@ export const useConversationStore = defineStore('conversation', () => {
   // In-memory, resets on reload.
   const selectedDraftType = ref(new Map())
   let resolveDraftsReady
-  const draftsReady = new Promise((resolve) => { resolveDraftsReady = resolve })
+  const newDraftsReady = () => new Promise(resolve => { resolveDraftsReady = resolve })
+  const draftsReady = ref(newDraftsReady())
+  let pendingDraftChanges
   const userStore = useUserStore()
+  watch(() => userStore.userID, (_, previous) => {
+    if (!previous) return
+    pendingDraftChanges = null
+    drafts.value.clear()
+    selectedDraftType.value.clear()
+    resolveDraftsReady()
+    draftsReady.value = newDraftsReady()
+  }, { flush: 'sync' })
   const usersStore = useUsersStore()
   const notificationStore = useNotificationStore()
   const router = useRouter()
@@ -227,7 +238,7 @@ export const useConversationStore = defineStore('conversation', () => {
   })
 
   // Convos whose message cache is stale; drained lazily by fetchMessages on next open.
-  const staleConversationUUIDs = new Set()
+  const staleConversationUUIDs = reactive(new Set())
   const CONVERSATION_CACHE_MAX = 50
   const conversationDataCache = new Map()
 
@@ -516,7 +527,11 @@ export const useConversationStore = defineStore('conversation', () => {
     }
   }
 
-  const hasPendingMessages = computed(() => [...messages.pending.values()].includes(conversation.data?.uuid))
+  // A newer page can be visible while earlier replies are still missing.
+  const hasPendingMessages = computed(() =>
+    staleConversationUUIDs.has(conversation.data?.uuid) ||
+    [...messages.pending.values()].includes(conversation.data?.uuid)
+  )
 
   function clearPendingMessages (uuid) {
     for (const [messageUUID, conversationUUID] of messages.pending) {
@@ -529,43 +544,70 @@ export const useConversationStore = defineStore('conversation', () => {
     return time > 0 && time > messages.data.getLatestPersistedAt(uuid)
   }
 
-  function readMessagePage (load, page) {
+  function readMessagePage (load, page, beforeID, syncFromID) {
+    const params = { page, page_size: MESSAGE_LIST_PAGE_SIZE, cursor: true }
+    if (beforeID) params.before_id = beforeID
+    if (syncFromID) params.sync_from_id = syncFromID
     return retryConversationRead(
-      () => api.getConversationMessages(load.uuid, { page, page_size: MESSAGE_LIST_PAGE_SIZE }),
+      () => api.getConversationMessages(load.uuid, params),
       () => activeMessageLoad === load && isViewingConversation(load.uuid)
     )
   }
 
   async function fetchRecentMessages (load, reloadHistory) {
     const { uuid } = load
-    const latestFetchedAt = messages.data.getLatestFetchedAt(uuid)
-    const minimumPages = reloadHistory ? messages.data.getLastFetchedPage(uuid) : 1
-    const historyTail = reloadHistory ? messages.data.getHistoryTail(uuid) : undefined
-    let reachedHistoryTail = !historyTail
-    const pages = []
+    const cache = messages.data
+    // Only a completed HTTP sync advances this boundary. A WebSocket delivery
+    // can be newer than a whole gap of messages that arrived while offline.
+    const head = cache.getHistoryHead(uuid)
+    const syncFromID = reloadHistory && cache.getBeforeID(uuid)
+    const historyTail = cache.getHistoryTail(uuid)
+    const minimumPages = cache.getLastFetchedPage(uuid)
+    let newestAdded, first, beforeID, replayHistory, historyPage
     for (let page = 1; ; page++) {
-      const response = await readMessagePage(load, page)
+      const response = await readMessagePage(load, page, beforeID, page === 1 && syncFromID)
       if (activeMessageLoad !== load) return
       const result = response.data?.data || {}
       const results = result.results || []
-      pages.push({ page, results, totalPages: result.total_pages })
-      reachedHistoryTail ||= results.some(message => message.uuid === historyTail)
-      // After a longer pause, continue until the new pages meet the cached history.
-      if (!results.length || page >= (result.total_pages || 1) ||
-          (page >= minimumPages && reachedHistoryTail && (!latestFetchedAt ||
-            results.some(message => Date.parse(message.created_at) <= latestFetchedAt)))) break
+      const cursor = typeof result.has_more === 'boolean'
+      const hasMore = cursor ? result.has_more : page < result.total_pages
+      let changed = false
+      if (page === 1) {
+        first = results[0]
+        // Older server builds don't supply edit/recall patches.
+        replayHistory = reloadHistory && !Array.isArray(result.message_changes)
+        for (const patch of result.message_changes || []) {
+          changed = cache.applyPublicMessageUpdate(uuid, patch) || changed
+        }
+      }
+      newestAdded ||= results.find(message => !message.recalled_at && !cache.hasMessage(uuid, message.uuid) &&
+        (!head || compareMessageEditTimes(message.created_at, head.created_at) > 0))
+      // Publish immediately, but commit neither boundary until the gap is closed.
+      // Older servers use offsets, so remember the last successfully replayed page.
+      changed = cache.mergeMessages(uuid, results) || changed
+      if (!cursor || !historyTail) {
+        historyPage = { page, total: result.total_pages ?? page + Number(hasMore), last: results.at(-1) }
+      }
+      if (changed) incrementMessageVersion()
+      if (!results.length || !hasMore) break
+      const last = results.at(-1)
+      if (replayHistory) {
+        if (page >= minimumPages && (!historyTail || results.some(m => m.uuid === historyTail))) break
+      } else {
+        const order = head && compareMessageEditTimes(last.created_at, head.created_at)
+        if (head && (order < 0 || (order === 0 && last.id <= head.id))) break
+      }
+      if (cursor) {
+        if (!last.id || last.id === beforeID) throw new Error('Invalid message cursor')
+        beforeID = last.id
+      }
+      // Keep the gap unread even if a route change supersedes the next request.
+      staleConversationUUIDs.add(uuid)
     }
-
-    const newestAdded = pages.flatMap(page => page.results)
-      .find(message => !message.recalled_at && !messages.data.hasMessage(uuid, message.uuid) &&
-        (!reloadHistory || Date.parse(message.created_at) > latestFetchedAt))
-    let changed = false
-    for (const { page, results, totalPages } of pages) {
-      changed = messages.data.addMessages(uuid, results, page, totalPages) || changed
-    }
+    if (historyPage) cache.setHistoryPage(uuid, historyPage.page, historyPage.total, historyPage.last)
+    cache.setHistoryHead(uuid, first)
     staleConversationUUIDs.delete(uuid)
     clearPendingMessages(uuid)
-    if (changed) incrementMessageVersion()
     if (newestAdded) {
       setTimeout(() => {
         emitter.emit(EMITTER_EVENTS.NEW_MESSAGE, { conversation_uuid: uuid, message: newestAdded })
@@ -593,7 +635,7 @@ export const useConversationStore = defineStore('conversation', () => {
     const listRow = conversations.data.find(conversation => conversation.uuid === uuid)
     const listTimestamp = listRow?.last_message_at
     const detail = conversation.data?.uuid === uuid ? conversation.data : conversationDataCache.get(uuid)
-    // Edits and older recalls keep the last-send timestamp unchanged, so revalidate cached chat pages.
+    // Edits and recalls need checking even when the last-send timestamp did not change.
     const reloadHistory = (detail?.inbox_channel || listRow?.inbox_channel) === 'livechat'
     if (!fetchNextPage && cachedHistory &&
         (reloadHistory || refresh || staleConversationUUIDs.has(uuid) || hasNewerMessages(uuid, listTimestamp))) {
@@ -624,10 +666,10 @@ export const useConversationStore = defineStore('conversation', () => {
     messages.fetching = true
     const page = messages.data.getLastFetchedPage(uuid) + 1
     try {
-      const response = await readMessagePage(load, page)
+      const response = await readMessagePage(load, page, messages.data.getBeforeID(uuid))
       if (activeMessageLoad !== load) return
       const result = response.data?.data || {}
-      messages.data.addMessages(uuid, result.results || [], result.page, result.total_pages)
+      messages.data.addMessages(uuid, result.results || [], result.page, result.total_pages ?? page + Number(result.has_more))
       if (!fetchNextPage) staleConversationUUIDs.delete(uuid)
       clearPendingMessages(uuid)
       incrementMessageVersion()
@@ -737,6 +779,7 @@ export const useConversationStore = defineStore('conversation', () => {
       messages.data.updateMessage(conversationUUID, messageUUID, {
         content: deletedText,
         text_content: deletedText,
+        attachments: [],
         meta: { ...(existing?.meta || {}), deleted_at: new Date().toISOString() }
       })
       incrementMessageVersion()
@@ -1258,6 +1301,7 @@ export const useConversationStore = defineStore('conversation', () => {
     const message = messages.data.getMessage(conversation_uuid, uuid)
     if (!message) return
     const statusChanged = fields.status && fields.status !== message.status
+    if (fields.status === 'pending') fields.delivery_uncertain = false
     if (statusChanged && message.status_check_timed_out) fields.status_check_timed_out = false
     messages.data.updateMessage(conversation_uuid, uuid, fields)
     incrementMessageVersion()
@@ -1407,22 +1451,34 @@ export const useConversationStore = defineStore('conversation', () => {
   }
 
   async function fetchAllDrafts () {
+    // Local edits and deletes made during a slow warmup take precedence.
+    const changes = new Set()
+    pendingDraftChanges = changes
     try {
       const resp = await api.getAllDrafts()
+      if (pendingDraftChanges !== changes) return
       const newDrafts = new Map()
       if (resp.data?.data) {
         for (const draft of resp.data.data) {
           newDrafts.set(draftMapKey(draft.conversation_uuid, draft.type), draft)
         }
       }
+      for (const key of changes) {
+        if (drafts.value.has(key)) newDrafts.set(key, drafts.value.get(key))
+        else newDrafts.delete(key)
+      }
       drafts.value = newDrafts
     } catch (e) {
+      if (pendingDraftChanges !== changes) return
       emitter.emit(EMITTER_EVENTS.SHOW_TOAST, {
         variant: 'destructive',
         description: handleHTTPError(e).message
       })
     } finally {
-      resolveDraftsReady()
+      if (pendingDraftChanges === changes) {
+        pendingDraftChanges = null
+        resolveDraftsReady()
+      }
     }
   }
 
@@ -1431,11 +1487,13 @@ export const useConversationStore = defineStore('conversation', () => {
   }
 
   function setDraft (uuid, type, draft) {
+    pendingDraftChanges?.add(draftMapKey(uuid, type))
     drafts.value.set(draftMapKey(uuid, type), draft)
     drafts.value = new Map(drafts.value)
   }
 
   function removeDraft (uuid, type) {
+    pendingDraftChanges?.add(draftMapKey(uuid, type))
     drafts.value.delete(draftMapKey(uuid, type))
     drafts.value = new Map(drafts.value)
   }

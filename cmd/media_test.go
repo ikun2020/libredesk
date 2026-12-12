@@ -174,9 +174,11 @@ func TestStrictMediaPreviewNeverServesOriginal(t *testing.T) {
 
 func TestServeMediaFileSandboxesDownloads(t *testing.T) {
 	const uuid = "0b7a3c1e-2f4d-4b8a-9c6e-1d2f3a4b5c6d"
-	dir := t.TempDir()
-	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
-	if err := os.WriteFile(filepath.Join(dir, uuid), svg, 0o600); err != nil {
+	// ServeFile caches the open file beyond Response.Reset. Use a stable fixture
+	// so Windows does not have to unlink a file still held by the cache.
+	const dir = "testdata"
+	svg, err := os.ReadFile(filepath.Join(dir, uuid))
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := ko.Set("upload.fs.upload_path", dir); err != nil {
@@ -216,6 +218,10 @@ func TestServeMediaFileSandboxesDownloads(t *testing.T) {
 			media := &mmodels.Media{ContentType: tt.contentType, Filename: "file", Private: true}
 			if err := serveMediaFile(req, app, uuid, media); err != nil {
 				t.Fatal(err)
+			}
+			defer req.RequestCtx.Response.Reset()
+			if req.RequestCtx.Response.StatusCode() != fasthttp.StatusOK || !bytes.Equal(req.RequestCtx.Response.Body(), svg) {
+				t.Fatal("expected a successful response with the original SVG bytes")
 			}
 
 			h := &req.RequestCtx.Response.Header

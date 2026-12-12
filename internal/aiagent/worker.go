@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"github.com/abhinavxd/libredesk/internal/attachment"
 	cmodels "github.com/abhinavxd/libredesk/internal/conversation/models"
 	statusmodels "github.com/abhinavxd/libredesk/internal/conversation/status/models"
+	"github.com/abhinavxd/libredesk/internal/envelope"
 	imageutil "github.com/abhinavxd/libredesk/internal/image"
 	"github.com/abhinavxd/libredesk/internal/inbox"
 	"github.com/abhinavxd/libredesk/internal/inbox/channel/livechat"
@@ -167,7 +169,7 @@ func (m *Manager) handoffByConvID(convID int, reason string) {
 			m.lo.Error("recovered from panic handing off dropped ai job", "conversation_id", convID, "panic", r, "stack", string(debug.Stack()))
 		}
 	}()
-	conv, err := m.convo.GetConversation(convID, "", "")
+	conv, err := m.readConversation(context.Background(), convID)
 	if err != nil {
 		m.lo.Error("error loading conversation to hand off dropped ai job", "conversation_id", convID, "error", err)
 		return
@@ -175,7 +177,7 @@ func (m *Manager) handoffByConvID(convID int, reason string) {
 	if !conv.AssignedUserID.Valid {
 		return
 	}
-	assistant, err := m.GetAssistantByUserID(int(conv.AssignedUserID.Int))
+	assistant, err := m.readAssistant(context.Background(), int(conv.AssignedUserID.Int))
 	if err != nil {
 		if err != sql.ErrNoRows {
 			m.lo.Error("error loading assistant to hand off dropped ai job", "conversation_id", convID, "error", err)
@@ -199,8 +201,38 @@ func (m *Manager) markDone(convID int) {
 	}
 }
 
+// Retry only the failed read. Replaying the entire run could execute a tool twice.
+func retryRead[T any](ctx context.Context, read func() (T, error)) (T, error) {
+	for attempt := 0; ; attempt++ {
+		result, err := read()
+		var apiErr envelope.Error
+		if err == nil || attempt == 2 || errors.Is(err, sql.ErrNoRows) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			(errors.As(err, &apiErr) && apiErr.Code < 500) {
+			return result, err
+		}
+		select {
+		case <-ctx.Done():
+			return result, ctx.Err()
+		case <-time.After((100 * time.Millisecond) << attempt):
+		}
+	}
+}
+
+func (m *Manager) readConversation(ctx context.Context, convID int) (cmodels.Conversation, error) {
+	return retryRead(ctx, func() (cmodels.Conversation, error) {
+		return m.convo.GetConversation(convID, "", "")
+	})
+}
+
+func (m *Manager) readAssistant(ctx context.Context, userID int) (models.Assistant, error) {
+	return retryRead(ctx, func() (models.Assistant, error) {
+		return m.GetAssistantByUserID(userID)
+	})
+}
+
 func (m *Manager) handle(ctx context.Context, convID int) {
-	conv, err := m.convo.GetConversation(convID, "", "")
+	conv, err := m.readConversation(ctx, convID)
 	if err != nil {
 		m.lo.Error("error fetching conversation for ai agent", "conversation_id", convID, "error", err)
 		return
@@ -208,7 +240,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	if !conv.AssignedUserID.Valid {
 		return
 	}
-	assistant, err := m.GetAssistantByUserID(int(conv.AssignedUserID.Int))
+	assistant, err := m.readAssistant(ctx, int(conv.AssignedUserID.Int))
 	if err != nil {
 		if err != sql.ErrNoRows {
 			m.lo.Error("error fetching assistant for ai agent", "conversation_id", convID, "user_id", conv.AssignedUserID.Int, "error", err)
@@ -223,7 +255,10 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		return
 	}
 
-	msgs, _, err := m.convo.GetAIConversationMessages(conv.UUID, 1 /** page **/, m.maxHistoryMessages)
+	msgs, err := retryRead(ctx, func() ([]cmodels.Message, error) {
+		messages, _, err := m.convo.GetAIConversationMessages(conv.UUID, 1, m.maxHistoryMessages)
+		return messages, err
+	})
 	if err != nil {
 		m.lo.Error("error fetching messages for ai agent", "conversation_uuid", conv.UUID, "error", err)
 		return
@@ -256,7 +291,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		return
 	}
 	if acceptedConfirmation {
-		fresh, err := m.convo.GetConversation(convID, "", "")
+		fresh, err := m.readConversation(ctx, convID)
 		if err == nil {
 			if fresh.AssignedUserID.Valid && int(fresh.AssignedUserID.Int) == assistant.UserID &&
 				lastConversationEnd(fresh).Equal(lastEndedAt) &&
@@ -266,10 +301,15 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 			return
 		}
 		m.lo.Error("error checking conversation before applying confirmation", "conversation_uuid", conv.UUID, "error", err)
+		return
 	}
 	// Reassignment and resolution start a fresh reply budget without clearing the chat history.
-	var turns int
-	if err := m.q.CountAITurns.Get(&turns, conv.ID, assistant.UserID); err != nil {
+	turns, err := retryRead(ctx, func() (int, error) {
+		var count int
+		err := m.q.CountAITurns.Get(&count, conv.ID, assistant.UserID)
+		return count, err
+	})
+	if err != nil {
 		m.lo.Error("error counting ai turns", "conversation_id", conv.ID, "error", err)
 		m.handoff(conv, assistant, m.i18n.T("ai.agent.handoffError"))
 		return
@@ -355,7 +395,7 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	stopTyping()
 	// A human agent may have taken over or resolved the conversation mid-run; if so, drop this
 	// run's reply and status actions instead of talking over them.
-	fresh, ferr := m.convo.GetConversation(convID, "", "")
+	fresh, ferr := m.readConversation(ctx, convID)
 	if ferr != nil {
 		m.lo.Error("error checking conversation before AI reply", "conversation_uuid", conv.UUID, "error", ferr)
 		return
@@ -386,7 +426,9 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 			return
 		}
 		if transferred, _ := m.handoff(conv, assistant, outcome.handoffReason); transferred && answer != "" {
-			_ = m.postReply(conv, assistant, answer, replyMeta(nil, articleIDs))
+			// The transfer deliberately released ownership. Only its success notice
+			// can use the ordinary queue after that point.
+			_, _ = m.postReply(conv, assistant, answer, replyMeta(nil, articleIDs), true)
 		}
 		return
 	}
@@ -402,8 +444,10 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 	}
 	if answer != "" {
 		m.lo.Debug("ai agent replying", "conversation_uuid", conv.UUID, "reply_len", len(answer), "resolved", outcome.resolved)
-		if err := m.postReply(conv, assistant, answer, replyMeta(answerSuggestions, articleIDs)); err != nil {
-			m.handoff(conv, assistant, m.i18n.T("ai.agent.handoffError"))
+		if queued, err := m.postReply(conv, assistant, answer, replyMeta(answerSuggestions, articleIDs), false); !queued {
+			if err != nil {
+				m.handoff(conv, assistant, m.i18n.T("ai.agent.handoffError"))
+			}
 			return
 		}
 	}
@@ -413,8 +457,10 @@ func (m *Manager) handle(ctx context.Context, convID int) {
 		}
 		meta := suggestedRepliesMeta(confirmSuggestions)
 		meta["is_confirmation"] = true
-		if err := m.postReply(conv, assistant, confirm, meta); err != nil {
-			m.handoff(conv, assistant, m.i18n.T("ai.agent.handoffError"))
+		if queued, err := m.postReply(conv, assistant, confirm, meta, false); !queued {
+			if err != nil {
+				m.handoff(conv, assistant, m.i18n.T("ai.agent.handoffError"))
+			}
 			return
 		}
 	}
@@ -466,7 +512,7 @@ func (m *Manager) keepTyping(conversationUUID string) func() {
 	}
 }
 
-func (m *Manager) postReply(conv cmodels.Conversation, assistant models.Assistant, text string, meta map[string]any) error {
+func (m *Manager) postReply(conv cmodels.Conversation, assistant models.Assistant, text string, meta map[string]any, afterHandoff bool) (bool, error) {
 	var to []string
 	if conv.InboxChannel == channelEmail && conv.Contact.Email.String != "" {
 		to = []string{conv.Contact.Email.String}
@@ -477,11 +523,20 @@ func (m *Manager) postReply(conv cmodels.Conversation, assistant models.Assistan
 	meta["ai_assistant_id"] = assistant.ID
 	articleIDs, _ := meta["ai_article_ids"].([]int)
 	content := articleCitationHTML(text, articleIDs)
-	if _, err := m.convo.QueueReply(nil, conv.InboxID, assistant.UserID, conv.ContactID, conv.UUID, content, to, nil, nil, "" /** sendFrom **/, meta); err != nil {
-		m.lo.Error("error sending assistant reply", "conversation_uuid", conv.UUID, "error", err)
-		return err
+	var queued bool
+	var err error
+	if afterHandoff {
+		_, err = m.convo.QueueReply(nil, conv.InboxID, assistant.UserID, conv.ContactID, conv.UUID, content, to, nil, nil, "", meta)
+		queued = err == nil
+	} else {
+		queued, err = m.convo.QueueAIReplyIfCurrent(conv, assistant.UserID, content, to, meta)
 	}
-	return nil
+	if err != nil {
+		m.lo.Error("error sending assistant reply", "conversation_uuid", conv.UUID, "error", err)
+	} else if !queued {
+		m.lo.Debug("dropping stale assistant reply", "conversation_uuid", conv.UUID)
+	}
+	return queued, err
 }
 
 func (m *Manager) CompleteHandoff(conv cmodels.Conversation) error {
@@ -533,7 +588,8 @@ func (m *Manager) requestHandoffForm(conv cmodels.Conversation, assistant models
 	if !config.PreChatForm.Enabled || !config.PreChatForm.HandoffOnly || !slices.ContainsFunc(config.PreChatForm.Fields, func(field livechat.PreChatFormField) bool { return field.Enabled }) {
 		return false
 	}
-	if err := m.postReply(conv, assistant, m.i18n.T("ai.agent.handoffFormPrompt"), map[string]any{"handoff_form_pending": true}); err != nil {
+	// Stale forms also end this run, without trying to transfer a new round.
+	if _, err := m.postReply(conv, assistant, m.i18n.T("ai.agent.handoffFormPrompt"), map[string]any{"handoff_form_pending": true}, false); err != nil {
 		return false
 	}
 	return true

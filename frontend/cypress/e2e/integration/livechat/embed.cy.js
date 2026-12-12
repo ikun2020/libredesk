@@ -56,9 +56,13 @@ describe('Live chat widget embedded on a host page', () => {
     })
   })
 
-  it('keeps the original image visible after a missing thumbnail and reconnect', () => {
+  it('keeps a missing thumbnail accessible without fetching the original and restores the thumbnail on reconnect', () => {
     cy.createLivechatInbox(embedConfig({ features: { file_upload: true } })).then((inbox) => {
-      cy.intercept('GET', '**/uploads/thumb_*', { statusCode: 404, body: '' }).as('missingThumbnail')
+      cy.intercept('GET', '**/uploads/*').as('mediaRequests')
+      cy.intercept({ method: 'GET', url: '**/uploads/thumb_*', times: 1 }, {
+        statusCode: 404, body: ''
+      }).as('missingThumbnail')
+      cy.intercept('POST', '**/api/v1/widget/media/upload').as('upload')
       cy.intercept('GET', '**/api/v1/widget/chat/conversations/*').as('openedConversation')
       cy.visitWidgetHost(inbox.uuid)
       cy.widgetLauncher().click()
@@ -66,14 +70,14 @@ describe('Live chat widget embedded on a host page', () => {
       cy.widgetSend('Image fallback conversation')
       cy.wait('@openedConversation')
       cy.widgetBody().find('input[type="file"]').selectFile('../static/public/launcher-logo.png', { force: true })
-      cy.wait('@missingThumbnail')
-      const image = () => cy.widgetBody().find('[data-message-uuid] img[alt="launcher-logo.png"]')
-      image().should(($image) => {
-        expect($image[0].naturalWidth).to.be.greaterThan(0)
-        expect($image.attr('src')).not.to.include('/thumb_')
+      let originalPath
+      cy.wait('@upload').then(({ response }) => {
+        originalPath = new URL(response.body.data.attachments[0].url).pathname
       })
-      let originalImage
-      image().then(($image) => { originalImage = $image[0] })
+      cy.wait('@missingThumbnail').its('response.statusCode').should('eq', 404)
+      const button = () => cy.widgetBody().find('[data-message-uuid] button[aria-label="launcher-logo.png"]')
+      button().should('be.visible').and('be.enabled').and('contain.text', 'launcher-logo.png')
+      button().find('img').should('not.exist')
       cy.intercept('GET', '**/api/v1/widget/chat/conversations/*', (req) => {
         req.continue((res) => {
           for (const message of res.body.data.messages) {
@@ -90,11 +94,18 @@ describe('Live chat widget embedded on a host page', () => {
         const frame = win.Libredesk.iframe.contentWindow
         frame.dispatchEvent(new frame.Event('online'))
       })
-      cy.wait('@recoveredConversation').its('response.statusCode').should('eq', 200)
-      image().should(($image) => {
-        expect($image[0]).to.eq(originalImage)
+      cy.wait('@recoveredConversation', { requestTimeout: 20000 }).then(({ request, response }) => {
+        expect(response.statusCode).to.eq(200)
+        expect(new URL(request.url).searchParams.get('sync_from_id')).to.match(/^[1-9]\d*$/)
+        expect(response.body.data.message_changes).to.be.an('array')
+      })
+      button().find('img').should('be.visible').and(($image) => {
         expect($image[0].naturalWidth).to.be.greaterThan(0)
-        expect($image.attr('src')).not.to.include('/thumb_')
+        expect($image.attr('src')).to.include('/thumb_').and.include('refresh=1')
+      })
+      cy.get('@mediaRequests.all').should((requests) => {
+        const paths = requests.map(({ request }) => new URL(request.url).pathname)
+        expect(paths).not.to.include(originalPath)
       })
     })
   })
@@ -107,7 +118,15 @@ describe('Live chat widget embedded on a host page', () => {
       let originalDocument
       cy.createLivechatInbox({}, { csat_enabled: true }).then((created) => { inbox = created })
       cy.then(() => cy.widgetInit(inbox.uuid)).then((created) => { session = created })
-      cy.then(() => cy.visit(`/inboxes/all/conversation/${session.conversationUuid}`))
+      cy.then(() => cy.visit(`/inboxes/all/conversation/${session.conversationUuid}`, {
+        onBeforeLoad(win) { cy.spy(win.WebSocket.prototype, 'send').as('agentSend') }
+      }))
+      // A cold visit can render the HTTP snapshot before the agent socket is ready.
+      cy.get('@agentSend', { timeout: 20000 }).should((send) => {
+        expect(send.getCalls().some(({ args: [frame] }) =>
+          frame.includes('conversation_subscribe') && frame.includes(session.conversationUuid)
+        ), 'agent subscribed to this conversation').to.be.true
+      })
       cy.document().then((doc) => { originalDocument = doc })
       cy.then(() => cy.api('PUT', `/api/v1/conversations/${session.conversationUuid}/status`, {
         status: 'Resolved'

@@ -32,16 +32,19 @@ function readInboxLocale () {
   return null
 }
 
-async function loadAppSettings (settingsStore) {
-  const response = await api.getConfig({ include_language: true })
+async function loadAppSettings (settingsStore, cached) {
+  const response = await api.getConfig({ include_language: !cached })
   const { 'app.lang_messages': bundledMessages, ...config } = response.data.data
   settingsStore.setPublicConfig(config)
   const lang = config['app.lang'] || 'en-US'
-  const messages = bundledMessages ?? (await api.getLanguage(lang)).data
 
   // Set favicon.
   if (config['app.favicon_url'])
     setFavicon(config['app.favicon_url'])
+
+  // Reuse the pack without extending its original expiry on every visit.
+  if (!bundledMessages && cached?.lang === lang) return cached
+  const messages = bundledMessages ?? (await api.getLanguage(lang)).data
 
   // Only public translations are reusable. Always fetch login options and private data live.
   try {
@@ -72,7 +75,7 @@ async function initApp () {
   app.config.globalProperties.emitter = mitt()
   const settingsStore = useAppSettingsStore(pinia)
   const cached = readInboxLocale()
-  const settingsRequest = loadAppSettings(settingsStore)
+  const settingsRequest = loadAppSettings(settingsStore, cached)
 
   // Start loading the first route alongside the settings and language.
   app.use(router)

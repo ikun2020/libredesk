@@ -1,6 +1,10 @@
-import { ref, watch } from 'vue'
-import { useDebounceFn, useEventListener } from '@vueuse/core'
+import { onUnmounted, ref, watch } from 'vue'
+import { useEventListener } from '@vueuse/core'
+import { useI18n } from 'vue-i18n'
 import { useConversationStore } from '@main/stores/conversation'
+import { useUserStore } from '@main/stores/user'
+import { useEmitter } from '@main/composables/useEmitter'
+import { EMITTER_EVENTS } from '@main/constants/emitterEvents.js'
 import { MACRO_CONTEXT } from '@main/constants/conversation'
 import { getTextFromHTML } from '@shared-ui/utils/string.js'
 import api from '@main/api'
@@ -46,8 +50,85 @@ const sameDraft = (a, b) => {
   return (a?.content || '') === (b?.content || '') && metaSignature(a?.meta) === metaSignature(b?.meta)
 }
 
+// The optimistic store is shared by successive reply boxes. Keep their writes in
+// the same order, including a delete that supersedes a slow or failed save.
+const draftQueues = new WeakMap()
+const retryDelays = [2000, 5000, 10000]
+
+function getDraftQueue (store, userStore) {
+  const account = userStore.userID
+  const existing = draftQueues.get(store)
+  if (existing?.account === account) return existing
+  // A different agent may have signed in while the composer was unmounted.
+  if (existing && existing.cachedDrafts === store.drafts) store.drafts.clear()
+
+  const pending = new Map()
+  let chain = Promise.resolve()
+  let warned = false
+  const active = () => userStore.userID === account && draftQueues.get(store) === queue
+  const schedule = (job) => {
+    if (job.queued || !active()) return
+    clearTimeout(job.timer)
+    job.queued = true
+    const current = () => active() && pending.get(job.key) === job
+    chain = chain.then(async () => {
+      if (!current()) return
+      try {
+        if (job.draft) await api.saveDraft(job.uuid, job.type, job.draft)
+        else await api.deleteDraft(job.uuid, job.type)
+      } catch {
+        if (!current()) return
+        job.queued = false
+        if (!queue.notify) return
+        if (!warned) queue.notify()
+        warned = true
+        if (job.attempt < retryDelays.length) {
+          job.timer = setTimeout(() => schedule(job), retryDelays[job.attempt++])
+        }
+        return
+      }
+      if (!current()) return
+      pending.delete(job.key)
+      if (!pending.size) warned = false
+    })
+  }
+  const queue = {
+    account,
+    active,
+    notify: null,
+    write (uuid, type, draft) {
+      const key = draftKey(uuid, type)
+      const previous = pending.get(key)
+      if (previous && sameDraft(previous.draft, draft)) return
+      clearTimeout(previous?.timer)
+      const job = { key, uuid, type, draft, attempt: 0 }
+      pending.set(key, job)
+      schedule(job)
+    },
+    retry () {
+      pending.forEach(schedule)
+    },
+    pause () {
+      pending.forEach(job => clearTimeout(job.timer))
+      queue.cachedDrafts = store.drafts
+      queue.notify = null
+    }
+  }
+  draftQueues.set(store, queue)
+  return queue
+}
+
 export function useDraftManager (conversationUUID, messageType, uploadedFiles = null) {
   const conversationStore = useConversationStore()
+  const userStore = useUserStore()
+  const emitter = useEmitter()
+  const { t } = useI18n()
+  const notify = () => emitter.emit(EMITTER_EVENTS.SHOW_TOAST, {
+    variant: 'destructive',
+    description: t('replyBox.draftSyncFailed')
+  })
+  let queue, debounceTimer
+  let disposed = false
   const htmlContent = ref('')
   const textContent = ref('')
   const isLoading = ref(false)
@@ -55,16 +136,15 @@ export function useDraftManager (conversationUUID, messageType, uploadedFiles = 
   const loadedMacroActions = ref([])
   const loadedMacroID = ref(0)
 
-  // Live-key guard: the editor is transiently empty during open/switch and must not clobber a stored draft.
-  const loadedKey = ref(null)
-  const currentKey = () => draftKey(conversationUUID.value, messageType.value)
+  // The route can change before teardown. Only flush into the draft that owns the editor.
+  let loaded = null
 
   const buildDraft = () => {
     const meta = {}
     const macro = conversationStore.getMacro(MACRO_CONTEXT.REPLY)
     const macroActions = macro?.actions || []
     if (macro?.id > 0) meta.macro_id = macro.id
-    if (macroActions.length > 0) meta.macro_actions = macroActions
+    if (macroActions.length > 0) meta.macro_actions = JSON.parse(JSON.stringify(macroActions))
     if (uploadedFiles?.value?.length > 0) {
       meta.attachments = uploadedFiles.value.map(file => ({
         id: file.id,
@@ -87,49 +167,95 @@ export function useDraftManager (conversationUUID, messageType, uploadedFiles = 
     loadedMacroID.value = Number(draft?.meta?.macro_id) > 0 ? Number(draft.meta.macro_id) : 0
   }
 
-  const load = async (uuid, type) => {
+  const load = async (uuid, type, owner) => {
     isLoading.value = true
-    loadedKey.value = null
+    loaded = null
     // Prefetch may still be in flight on a fresh page load; reading the store now would apply an empty draft.
     const before = htmlContent.value
     await conversationStore.draftsReady
+    if (disposed || !owner.active()) return
     // If the user typed while drafts were still loading, keep their input instead of clobbering it.
     if (htmlContent.value === before) {
       applyDraft(conversationStore.getDraft(uuid, type))
     }
-    loadedKey.value = draftKey(uuid, type)
+    loaded = { uuid, type }
     isLoading.value = false
   }
 
-  // Serialize every server write so a delete can never land before an earlier save and resurrect the row.
-  let syncChain = Promise.resolve()
-  const queueSync = (fn) => {
-    syncChain = syncChain.then(fn, fn)
-  }
-
-  // Update the store synchronously; server sync runs in the background, never awaited.
+  // Optimistic edits stay available when the user switches conversations.
   const save = (uuid, type) => {
+    if (!queue?.active()) return
     const draft = buildDraft()
     if (sameDraft(draft, conversationStore.getDraft(uuid, type))) return
     if (isDraftEmpty(draft)) {
       conversationStore.removeDraft(uuid, type)
-      queueSync(() => api.deleteDraft(uuid, type).catch(() => {}))
+      queue.write(uuid, type, null)
     } else {
       conversationStore.setDraft(uuid, type, draft)
-      queueSync(() => api.saveDraft(uuid, type, draft).catch(() => {}))
+      queue.write(uuid, type, draft)
     }
   }
 
-  const debouncedSave = useDebounceFn(() => {
-    if (loadedKey.value === currentKey()) save(conversationUUID.value, messageType.value)
-  }, 500)
+  const flush = () => {
+    clearTimeout(debounceTimer)
+    if (loaded) save(loaded.uuid, loaded.type)
+  }
 
   const clearDraft = (uuid = conversationUUID.value, type = messageType.value) => {
-    if (!uuid) return
+    if (!uuid || !queue?.active()) return
     conversationStore.removeDraft(uuid, type)
-    queueSync(() => api.deleteDraft(uuid, type).catch(() => {}))
-    if (uuid === conversationUUID.value && type === messageType.value) applyDraft(null)
+    queue.write(uuid, type, null)
+    if (uuid === loaded?.uuid && type === loaded.type) {
+      clearTimeout(debounceTimer)
+      applyDraft(null)
+    }
   }
+
+  // Keep the original draft until delivery. Responses can outlive the composer,
+  // a mode switch or even a sign-in. Only settle the exact draft that was sent.
+  const beginDraftSend = (uuid, type) => {
+    const owner = queue
+    if (!owner?.active() || loaded?.uuid !== uuid || loaded.type !== type) return
+    const sent = buildDraft()
+    const stored = conversationStore.getDraft(uuid, type)
+    return (acceptedFiles = null) => {
+      if (!owner.active()) return false
+      const editing = !disposed && loaded?.uuid === uuid && loaded.type === type
+      const latest = editing ? buildDraft() : conversationStore.getDraft(uuid, type)
+      if ((editing || latest !== stored) && !sameDraft(sent, latest)) return false
+      if (acceptedFiles) {
+        // WhatsApp accepted the caption and only some of the files.
+        const meta = { ...sent.meta, attachments: sent.meta.attachments.filter(file => !acceptedFiles.has(file.id)) }
+        const remaining = { content: '', meta }
+        conversationStore.setDraft(uuid, type, remaining)
+        owner.write(uuid, type, remaining)
+        if (editing) applyDraft(remaining)
+      } else {
+        clearDraft(uuid, type)
+      }
+      return editing
+    }
+  }
+
+  watch(() => userStore.userID, account => {
+    if (queue) {
+      queue.pause()
+      if (draftQueues.get(conversationStore) === queue) {
+        draftQueues.delete(conversationStore)
+        conversationStore.drafts.clear()
+      }
+      clearTimeout(debounceTimer)
+      loaded = null
+      isLoading.value = false
+      applyDraft(null)
+    }
+    queue = account ? getDraftQueue(conversationStore, userStore) : null
+    if (queue) {
+      queue.cachedDrafts = null
+      queue.notify = notify
+      queue.retry()
+    }
+  }, { immediate: true, flush: 'sync' })
 
   const watchSources = [
     htmlContent,
@@ -141,7 +267,9 @@ export function useDraftManager (conversationUUID, messageType, uploadedFiles = 
   watch(
     watchSources,
     () => {
-      if (!isLoading.value && loadedKey.value === currentKey()) debouncedSave()
+      if (!loaded || loaded.uuid !== conversationUUID.value || loaded.type !== messageType.value) return
+      clearTimeout(debounceTimer)
+      debounceTimer = setTimeout(flush, 500)
     },
     { deep: true }
   )
@@ -149,28 +277,46 @@ export function useDraftManager (conversationUUID, messageType, uploadedFiles = 
   // Serialize switches: a rapid A->B->A must not interleave save and load.
   let chain = Promise.resolve()
   watch(
-    [conversationUUID, messageType],
-    ([uuid, type], oldVals) => {
-      const [prevUuid, prevType] = oldVals || []
+    [conversationUUID, messageType, () => userStore.userID],
+    ([uuid, type]) => {
+      const owner = queue
+      if (!owner) {
+        isLoading.value = !!uuid
+        return
+      }
       chain = chain.then(async () => {
-        if (prevUuid && loadedKey.value === draftKey(prevUuid, prevType)) save(prevUuid, prevType)
-        if (uuid) await load(uuid, type)
-        else applyDraft(null)
+        if (disposed || !owner.active()) return
+        flush()
+        if (uuid) await load(uuid, type, owner)
+        else {
+          loaded = null
+          applyDraft(null)
+        }
       }).catch(() => {})
     },
     { immediate: true }
   )
 
+  const resume = () => {
+    flush()
+    queue?.retry()
+  }
+  useEventListener(window, 'online', resume)
   useEventListener(document, 'visibilitychange', () => {
-    if (document.visibilityState === 'hidden' && conversationUUID.value && loadedKey.value === currentKey()) {
-      save(conversationUUID.value, messageType.value)
-    }
+    if (document.hidden) flush()
+    else resume()
+  })
+  onUnmounted(() => {
+    disposed = true
+    flush()
+    if (queue?.notify === notify) queue.pause()
   })
 
   return {
     htmlContent,
     textContent,
     isLoading,
+    beginDraftSend,
     clearDraft,
     loadedAttachments,
     loadedMacroActions,

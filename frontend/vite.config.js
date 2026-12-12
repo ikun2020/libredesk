@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'url'
 import { createRequire } from 'module'
 import path from 'path'
+import process from 'node:process'
 import autoprefixer from 'autoprefixer'
 import tailwind from 'tailwindcss'
 import { defineConfig } from 'vite'
@@ -95,7 +96,8 @@ export default defineConfig(({ mode, command }) => {
           ...(!isWidget && { experimentalMinChunkSize: 16 * 1024 }),
           manualChunks: {
             'vue-vendor': ['vue', 'vue-router', 'pinia'],
-            'radix': ['radix-vue', 'reka-ui'],
+            // Let the widget split optional form and popover controls with their lazy views.
+            ...(!isWidget && { 'radix': ['radix-vue', 'reka-ui'] }),
             'icons': ['lucide-vue-next', '@radix-icons/vue'],
             'utils': ['@vueuse/core', 'clsx', 'tailwind-merge', 'class-variance-authority'],
             'forms': ['vee-validate', '@vee-validate/zod', 'zod'],

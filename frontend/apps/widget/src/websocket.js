@@ -16,10 +16,13 @@ export const WS_EVENT = {
   CONVERSATION_UPDATE: 'conversation_update',
 }
 
-// sync retries ~5 min (100 × 3s); WS reconnects every 2s up to ~5 min (150 attempts).
+// Sync retries for ~5 min. A failed connection gets up to 150 retries.
 const SYNC_MAX_RETRIES = 100
 const SYNC_RETRY_DELAY_MS = 3000
 const RECONNECT_INTERVAL_MS = 2000
+const HANDSHAKE_TIMEOUT_MS = 10000
+const RESUME_PONG_TIMEOUT_MS = 3000
+const MIN_PING_INTERVAL_MS = 1000 // cmd/widget_ws.go ignores more frequent pings.
 
 let widgetWSClient
 let _syncOnFirstConnect = true
@@ -31,15 +34,19 @@ export class WidgetWebSocketClient {
     this.maxReconnectAttempts = 150
     this.isReconnecting = false
     this.reconnectTimer = null
+    this.handshakeTimer = null
     this.manualClose = false
     this.pingInterval = null
-    this.lastSyncAt = 0
+    this.resumeProbeTimer = null
+    this.lastResumeProbeAt = null
+    this.lastPingAt = null
     this.lastPong = Date.now()
     this.wsInitiated = false
     this.token = null
     this.inboxId = null
     this.syncRetryTimer = null
-    this.networkListenersSetup = false
+    this.currentSync = null
+    this.removeNetworkListeners = null
     this.recovering = false
     this.connectedBannerTimer = null
   }
@@ -55,14 +62,20 @@ export class WidgetWebSocketClient {
   connect () {
     if (this.isReconnecting || this.manualClose) return
 
-    if (this.socket) this.socket.close()
+    this.releaseSocket()
 
     try {
-      this.socket = new WebSocket('/widget/ws')
-      this.socket.addEventListener('open', this.handleOpen.bind(this))
-      this.socket.addEventListener('message', this.handleMessage.bind(this))
-      this.socket.addEventListener('error', this.handleError.bind(this))
-      this.socket.addEventListener('close', this.handleClose.bind(this))
+      const socket = new WebSocket('/widget/ws')
+      this.socket = socket
+      socket.addEventListener('open', this.handleOpen.bind(this))
+      socket.addEventListener('message', this.handleMessage.bind(this))
+      socket.addEventListener('error', this.handleError.bind(this))
+      socket.addEventListener('close', this.handleClose.bind(this))
+      // Include the inbox join in the deadline. A transport can open without ever subscribing.
+      const timeout = HANDSHAKE_TIMEOUT_MS * Math.min(1 + this.reconnectAttempts, 3)
+      this.handshakeTimer = setTimeout(() => {
+        if (this.socket === socket) this.reconnect()
+      }, timeout)
     } catch (error) {
       console.error('Widget WebSocket connection error:', error)
       this.reconnect()
@@ -71,23 +84,25 @@ export class WidgetWebSocketClient {
 
   handleOpen (event) {
     if (event.target !== this.socket) return
-    this.reconnectAttempts = 0
-    this.isReconnecting = false
     this.lastPong = Date.now()
-    useWidgetStore().setConnectionFailed(false)
     this.setupPing()
 
-    // Auto-join inbox after connection if inbox_id is set.
     if (this.inboxId && this.token) {
       this.joinInbox()
+    } else {
+      this.finishHandshake()
     }
+  }
 
-    // Reconnect: always sync to catch missed messages.
-    // First connect: sync only for new visitors (no pre-existing session).
-    // Returning visitors skip - fetchInitialConversations handles initial data.
-    if (this.wsInitiated || _syncOnFirstConnect) {
-      this.syncMissedMessages()
-    }
+  finishHandshake () {
+    if (this.handshakeTimer === null) return
+    clearTimeout(this.handshakeTimer)
+    this.handshakeTimer = null
+    // A returning visitor already fetched initial history. Any retry can leave a gap.
+    const shouldSync = this.wsInitiated || this.reconnectAttempts > 0 || _syncOnFirstConnect
+    this.reconnectAttempts = 0
+    useWidgetStore().setConnectionFailed(false)
+    if (shouldSync) this.syncMissedMessages()
 
     this.finishRecovery()
     this.wsInitiated = true
@@ -101,12 +116,14 @@ export class WidgetWebSocketClient {
       const data = JSON.parse(event.data)
       const handlers = {
         [WS_EVENT.JOINED]: () => {
+          this.finishHandshake()
           if (window.parent && window.parent !== window) {
             window.parent.postMessage({ type: 'REQUEST_PAGE_INFO' }, '*')
           }
         },
         [WS_EVENT.PONG]: () => {
           this.lastPong = Date.now()
+          this.clearResumeProbe()
         },
         [WS_EVENT.NEW_MESSAGE]: () => {
           if (!data.data) return
@@ -161,15 +178,25 @@ export class WidgetWebSocketClient {
 
   handleClose (event) {
     if (event.target !== this.socket) return
+    this.reconnect()
+  }
+
+  releaseSocket () {
+    // Invalidate first. close() can dispatch synchronously or never finish on a dead link.
+    const socket = this.socket
+    this.socket = null
+    clearTimeout(this.handshakeTimer)
+    this.handshakeTimer = null
+    clearTimeout(this.syncRetryTimer)
+    this.syncRetryTimer = null
     this.clearPing()
-    if (!this.manualClose) {
-      this.beginRecovery()
-      this.reconnect()
-    }
+    if (socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING) socket.close()
   }
 
   reconnect () {
-    if (this.isReconnecting) return
+    if (this.manualClose || this.isReconnecting) return
+    this.releaseSocket()
+    this.beginRecovery()
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
       const widgetStore = useWidgetStore()
       widgetStore.setConnectionFailed(true)
@@ -209,62 +236,93 @@ export class WidgetWebSocketClient {
   }
 
   setupNetworkListeners () {
-    if (this.networkListenersSetup) return
-    this.networkListenersSetup = true
+    if (this.removeNetworkListeners) return
 
-    window.addEventListener('online', () => {
+    const online = () => {
       if (this.manualClose) return
-      if (this.reconnectTimer) {
-        clearTimeout(this.reconnectTimer)
-        this.reconnectTimer = null
-      }
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
       this.reconnectAttempts = 0
       this.isReconnecting = false
       useWidgetStore().setConnectionFailed(false)
-      if (this.socket) {
-        this.socket.close()
-      }
-      this.beginRecovery()
-      this.syncMissedMessages()
       this.reconnect()
-    })
+    }
 
-    // On tab return, if WS is not connected, sync data immediately and reconnect in parallel.
-    document.addEventListener('visibilitychange', () => {
-      if (this.manualClose) return
-      if (document.visibilityState === 'visible' && this.socket?.readyState !== WebSocket.OPEN) {
-        this.syncMissedMessages()
-        this.reconnect()
+    const resume = () => this.probeOnResume()
+    const visibility = () => {
+      if (document.hidden) {
+        this.clearResumeProbe()
+        this.lastResumeProbeAt = null
+      } else {
+        resume()
       }
-    })
+    }
+    window.addEventListener('online', online)
+    window.addEventListener('focus', resume)
+    window.addEventListener('pageshow', resume)
+    document.addEventListener('visibilitychange', visibility)
+    this.removeNetworkListeners = () => {
+      window.removeEventListener('online', online)
+      window.removeEventListener('focus', resume)
+      window.removeEventListener('pageshow', resume)
+      document.removeEventListener('visibilitychange', visibility)
+    }
+  }
+
+  probeOnResume () {
+    if (this.manualClose || this.isReconnecting || document.hidden || navigator.onLine === false) return
+    const socket = this.socket
+    if (socket?.readyState === WebSocket.CONNECTING) return
+    if (socket?.readyState !== WebSocket.OPEN) {
+      this.reconnectAttempts = 0
+      this.reconnect()
+      return
+    }
+
+    const now = Date.now()
+    if (this.resumeProbeTimer !== null ||
+      (this.lastResumeProbeAt !== null && now - this.lastResumeProbeAt < RESUME_PONG_TIMEOUT_MS)) return
+    this.lastResumeProbeAt = now
+    // A heartbeat can coincide with focus/visibilitychange. Reuse it within the server's rate limit.
+    const recentPing = this.lastPingAt !== null && now - this.lastPingAt < MIN_PING_INTERVAL_MS
+    if (recentPing && this.lastPong >= this.lastPingAt) return
+    this.resumeProbeTimer = setTimeout(() => {
+      this.resumeProbeTimer = null
+      if (this.socket === socket && !document.hidden) this.reconnect()
+    }, RESUME_PONG_TIMEOUT_MS)
+    if (!recentPing) this.sendPing()
+  }
+
+  clearResumeProbe () {
+    clearTimeout(this.resumeProbeTimer)
+    this.resumeProbeTimer = null
+  }
+
+  sendPing () {
+    this.lastPingAt = Date.now()
+    this.send({ type: 'ping' })
   }
 
   setupPing () {
     this.clearPing()
-    // Backend read deadline is 20s; ping every 10s so a single missed ping doesn't trip it.
+    const socket = this.socket
+    // A suspended tab can wake with an overdue interval and a healthy socket.
+    // Give a fresh ping time to return before acting on the old timestamp.
     this.pingInterval = setInterval(() => {
-      if (this.socket?.readyState === WebSocket.OPEN) {
-        try {
-          this.socket.send(JSON.stringify({
-            type: 'ping',
-          }))
-          if (Date.now() - this.lastPong > 30000) {
-            console.warn('No pong received in 30 seconds, closing widget connection')
-            this.socket.close()
-          }
-        } catch (e) {
-          console.error('Widget ping error:', e)
-          this.reconnect()
-        }
-      }
+      if (this.socket !== socket || socket.readyState !== WebSocket.OPEN || this.resumeProbeTimer !== null) return
+      const now = Date.now()
+      if (this.lastPingAt !== null && now - this.lastPingAt < MIN_PING_INTERVAL_MS) return
+      if (!document.hidden && now - this.lastPong > 30000) this.probeOnResume()
+      else this.sendPing()
     }, 10000)
   }
 
   clearPing () {
-    if (this.pingInterval) {
-      clearInterval(this.pingInterval)
-      this.pingInterval = null
-    }
+    this.clearResumeProbe()
+    clearInterval(this.pingInterval)
+    this.pingInterval = null
+    this.lastPingAt = null
+    this.lastResumeProbeAt = null
   }
 
   joinInbox () {
@@ -286,22 +344,29 @@ export class WidgetWebSocketClient {
 
   async syncMissedMessages (attempt = 0) {
     if (this.manualClose) return
-    const token = this.token
-    const now = Date.now()
-    if (attempt === 0 && now - this.lastSyncAt < 2000) return
-    this.lastSyncAt = now
+    if (this.currentSync?.token === this.token) return
+    const sync = { token: this.token, socket: this.socket }
+    this.currentSync = sync
     clearTimeout(this.syncRetryTimer)
+    this.syncRetryTimer = null
 
     const chatStore = useChatStore()
     const conversationsOk = await chatStore.fetchConversations(true, true)
-    if (this.manualClose || this.token !== token) return
+    if (this.currentSync !== sync || this.token !== sync.token) return
     const currentConversationUUID = chatStore.currentConversation?.uuid
     let conversationOk = true
-    if (currentConversationUUID) {
+    if (currentConversationUUID && this.socket === sync.socket) {
       conversationOk = await chatStore.loadConversation(currentConversationUUID, true, true)
     }
 
-    if (!this.manualClose && this.token === token && (!conversationsOk || !conversationOk) && attempt < SYNC_MAX_RETRIES) {
+    if (this.currentSync !== sync || this.token !== sync.token) return
+    this.currentSync = null
+    // If we rejoined during this request, take one new snapshot after the subscription.
+    if (this.socket !== sync.socket) {
+      if (this.socket && this.handshakeTimer === null) return this.syncMissedMessages()
+      return
+    }
+    if ((!conversationsOk || !conversationOk) && attempt < SYNC_MAX_RETRIES) {
       this.syncRetryTimer = setTimeout(() => this.syncMissedMessages(attempt + 1), SYNC_RETRY_DELAY_MS)
     }
   }
@@ -327,9 +392,14 @@ export class WidgetWebSocketClient {
 
   send (message) {
     if (this.socket?.readyState === WebSocket.OPEN) {
-      this.socket.send(JSON.stringify(message))
+      try {
+        this.socket.send(JSON.stringify(message))
+      } catch (error) {
+        console.error('Widget WebSocket send error:', error)
+        this.reconnect()
+      }
     } else {
-      console.warn('Widget WebSocket is not open. Message not sent:', message)
+      console.warn('Widget WebSocket is not open. Message not sent:', message.type)
     }
   }
 
@@ -337,9 +407,10 @@ export class WidgetWebSocketClient {
     this.manualClose = true
     this.token = null
     this.wsInitiated = false
-    this.clearPing()
-    clearTimeout(this.syncRetryTimer)
-    this.syncRetryTimer = null
+    this.currentSync = null
+    this.releaseSocket()
+    this.removeNetworkListeners?.()
+    this.removeNetworkListeners = null
     clearTimeout(this.connectedBannerTimer)
     this.connectedBannerTimer = null
     clearTimeout(this.reconnectTimer)
@@ -347,14 +418,10 @@ export class WidgetWebSocketClient {
     this.isReconnecting = false
     this.reconnectAttempts = 0
     this.recovering = false
-    this.lastSyncAt = 0
     const widgetStore = useWidgetStore()
     widgetStore.setConnectionFailed(false)
     widgetStore.setConnecting(false)
     widgetStore.setConnected(false)
-    const socket = this.socket
-    this.socket = null
-    socket?.close()
   }
 }
 

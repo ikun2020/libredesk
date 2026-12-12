@@ -3,11 +3,10 @@ package main
 import (
 	"encoding/json"
 	"html/template"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	hcmodels "github.com/abhinavxd/libredesk/internal/helpcenter/models"
 	"github.com/alicebob/miniredis/v2"
@@ -230,15 +229,22 @@ func FuzzResolveQueryLocale(f *testing.F) {
 }
 
 func TestMatchLangFile(t *testing.T) {
-	dir := t.TempDir()
-	for _, code := range []string{"en-US", "de-DE", "pt-BR", "pt-PT", "es-ES", "zh-CN"} {
-		if err := os.WriteFile(filepath.Join(dir, code+".json"), []byte("{}"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	fs, err := stuffbin.NewLocalFS("/", dir+":i18n")
+	// NewLocalFS leaves source files open, preventing temporary cleanup on Windows.
+	fs, err := stuffbin.NewFS()
 	if err != nil {
 		t.Fatalf("creating test filesystem: %v", err)
+	}
+	files := fstest.MapFS{}
+	for _, code := range []string{"en-US", "de-DE", "pt-BR", "pt-PT", "es-ES", "zh-CN"} {
+		name := "i18n/" + code + ".json"
+		files[name] = &fstest.MapFile{Data: []byte("{}")}
+		info, err := files.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.Add(stuffbin.NewFile(name, info, files[name].Data)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, tt := range []struct {
 		requested string

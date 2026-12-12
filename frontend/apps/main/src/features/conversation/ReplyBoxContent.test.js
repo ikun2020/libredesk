@@ -27,7 +27,7 @@ vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key) => key }) }))
 vi.mock('@main/api', () => ({ default: { searchMacros, getMacro, getQuickSendArticles } }))
 vi.mock('@main/components/editor/ConversationEditor.vue', () => ({
   default: {
-    props: ['sendOnEnter', 'insertContent', 'htmlContent'],
+    props: ['sendOnEnter', 'insertContent', 'htmlContent', 'disabled'],
     emits: ['send'],
     setup(editorProps, { expose, emit }) {
       expose({
@@ -38,6 +38,7 @@ vi.mock('@main/components/editor/ConversationEditor.vue', () => ({
       sendFromEditor = () => emit('send')
       return () => h('div', {
         contenteditable: true,
+        'data-disabled': editorProps.disabled,
         'data-send-on-enter': editorProps.sendOnEnter,
         'data-insert-content': editorProps.insertContent
       })
@@ -45,7 +46,7 @@ vi.mock('@main/components/editor/ConversationEditor.vue', () => ({
   }
 }))
 vi.mock('@/features/conversation/ReplyBoxMenuBar.vue', () => ({
-  default: { render() { return this.$slots['before-send']?.() } }
+  default: { render() { return h('div', this.$slots['before-send']?.()) } }
 }))
 vi.mock('@/features/conversation/MacroActionsPreview.vue', () => ({
   default: { render: () => null }
@@ -199,12 +200,16 @@ describe('reply editor sending', () => {
     props.uploadingFiles = []
     props.isSending = true
     await settle()
+    expect(host.querySelector('[contenteditable]').dataset.disabled).toBe('true')
+    expect(host.querySelector('.reply-box-body').hasAttribute('inert')).toBe(true)
     sendFromEditor()
     await settle()
     expect(onSend).not.toHaveBeenCalled()
 
     props.isSending = false
     await settle()
+    expect(host.querySelector('[contenteditable]').dataset.disabled).toBe('false')
+    expect(host.querySelector('.reply-box-body').hasAttribute('inert')).toBe(false)
     sendFromEditor()
     await settle()
     expect(onSend).toHaveBeenCalledOnce()

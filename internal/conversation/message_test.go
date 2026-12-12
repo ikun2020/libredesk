@@ -82,6 +82,7 @@ func TestAIConversationMessagesFilterBeforePagination(t *testing.T) {
 		{name: "complete page with a survey", replies: 14, surveys: 1, limit: 15},
 		{name: "newer surveys fill a page", replies: 1, surveys: 20, limit: 15},
 		{name: "older replies omitted", replies: 16, surveys: 3, limit: 15},
+		{name: "long thread uses an extra row", replies: 80, surveys: 3, limit: 15},
 		{name: "single message limit", replies: 2, surveys: 20, limit: 1},
 		{name: "surveys only", surveys: 20, limit: 15},
 		{name: "empty", limit: 15},
@@ -114,7 +115,7 @@ func TestAIConversationMessagesFilterBeforePagination(t *testing.T) {
 				t.Fatalf("eligible replies missing: got %d, want %d", len(messages), min(tc.replies, tc.limit))
 			}
 			for i, msg := range messages {
-				if msg.Total != tc.replies || msg.Private || msg.HasCSAT() || msg.TextContent != fmt.Sprintf("reply %d", tc.replies-i) {
+				if msg.Total != min(tc.replies, tc.limit+1) || msg.Private || msg.HasCSAT() || msg.TextContent != fmt.Sprintf("reply %d", tc.replies-i) {
 					t.Fatalf("incorrect AI history: %#v", messages)
 				}
 			}

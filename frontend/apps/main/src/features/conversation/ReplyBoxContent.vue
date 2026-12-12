@@ -58,7 +58,7 @@
       </div>
     </div>
 
-    <div class="reply-box-body flex min-h-0 flex-1 flex-col overflow-y-auto">
+    <div class="reply-box-body flex min-h-0 flex-1 flex-col overflow-y-auto" :inert="isSending || undefined">
     <!-- To, CC, and BCC fields -->
     <div v-if="conversationStore.current.inbox_channel === 'email'">
       <div
@@ -184,7 +184,7 @@
         "
         :insertContent="insertContent"
         :autoFocus="false"
-        :disabled="isDraftLoading"
+        :disabled="isDraftLoading || isSending"
         :sendOnEnter="!isTouchPrimary"
         :enableMentions="messageType === 'private_note'"
         :enableConversationReferences="messageType === 'private_note'"
@@ -220,6 +220,7 @@
     <!-- Editor menu bar with send button -->
     <ReplyBoxMenuBar
       class="mt-2 shrink-0"
+      :inert="isSending || undefined"
       :isFullscreen="isFullscreen"
       :isWhatsApp="isWhatsAppReply"
       :showWhatsAppTemplate="isWhatsAppReply"
@@ -543,6 +544,7 @@ const handleSend = async () => {
  */
 const handleSendAndSetStatus = async (status) => {
   if (!(await validateBeforeSend())) return
+  if (!enableSend.value || props.isSending) return
   emit('sendAndSetStatus', status)
 }
 

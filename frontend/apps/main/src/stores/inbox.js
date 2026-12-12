@@ -24,17 +24,26 @@ export const useInboxStore = defineStore('inbox', () => {
     .filter(inb => inb.channel === 'livechat')
     .map(inb => ({ label: inb.name, value: String(inb.id) }))
   )
-  const fetchInboxes = async (force = false) => {
-    if (!force && inboxes.value.length) return
-    try {
-      const response = await api.getInboxes()
+  let loading
+  let loaded = false
+  const fetchInboxes = (force = false) => {
+    if (!force && loading) return loading
+    if (!force && (loaded || inboxes.value.length)) return Promise.resolve()
+    // The list placeholder, sidebar and warmup can request this concurrently.
+    const request = api.getInboxes().then(response => {
+      // A forced refresh after an admin edit supersedes any earlier request.
+      if (loading !== request) return
       inboxes.value = response?.data?.data || []
-    } catch (error) {
+      loaded = true
+    }).catch(error => {
+      if (loading !== request) return
       emitter.emit(EMITTER_EVENTS.SHOW_TOAST, {
         variant: 'destructive',
         description: handleHTTPError(error).message
       })
-    }
+    }).finally(() => { if (loading === request) loading = null })
+    loading = request
+    return request
   }
   return {
     inboxes,

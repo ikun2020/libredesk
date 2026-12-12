@@ -220,7 +220,10 @@ const initChatConversation = (data, files = []) => {
   })
 }
 const getChatConversations = () => http.get('/api/v1/widget/chat/conversations')
-const getChatConversation = (uuid) => http.get(`/api/v1/widget/chat/conversations/${uuid}`)
+const getChatConversation = (uuid, syncFromID) =>
+  http.get(`/api/v1/widget/chat/conversations/${uuid}`, {
+    params: syncFromID ? { sync_from_id: syncFromID } : undefined
+  })
 const getOlderChatMessages = (uuid, beforeID) =>
   http.get(`/api/v1/widget/chat/conversations/${uuid}/messages`, { params: { before_id: beforeID } })
 const downloadTranscript = (uuid) =>

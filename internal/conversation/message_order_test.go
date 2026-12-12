@@ -1,7 +1,10 @@
 package conversation
 
 import (
+	"database/sql"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/abhinavxd/libredesk/internal/conversation/models"
 	"github.com/abhinavxd/libredesk/internal/dbutil"
@@ -30,6 +33,109 @@ func TestGetOutgoingPendingMessagesSerializesConversations(t *testing.T) {
 		t.Fatalf("marking first message sent: %v", err)
 	}
 	assertPendingMessageIDs(t, q.GetOutgoingPendingMessages, nil, []int{secondA, firstB})
+}
+
+func TestDeliveryAttemptSurvivesWorkerAndStatusWriteFailures(t *testing.T) {
+	db := testutil.NewDB(t, "dispatch_attempt")
+	var q queries
+	if err := dbutil.ScanSQLFile("queries.sql", &q, db, efs); err != nil {
+		t.Fatal(err)
+	}
+	conv, _, sender := seedOutgoingOrderTest(t, db)
+	id := insertPendingMessage(t, db, conv, sender, "one")
+	next := insertPendingMessage(t, db, conv, sender, "two")
+	var uuid string
+	var version time.Time
+	load := func() {
+		t.Helper()
+		if err := db.QueryRow("SELECT uuid, updated_at FROM conversation_messages WHERE id=$1", id).Scan(&uuid, &version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load()
+	var first, second string
+	if err := q.ClaimOutgoingMessage.Get(&first, id, version); err != nil || first == "" {
+		t.Fatalf("first claim %q: %v", first, err)
+	}
+	if err := q.ClaimOutgoingMessage.Get(&second, id, version); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("second worker claimed a message: %v", err)
+	}
+	// No status commit: neither the same message nor its successor may be sent.
+	assertPendingMessageIDs(t, q.GetOutgoingPendingMessages, nil, nil)
+	db.MustExec("UPDATE conversation_messages SET updated_at=now()-interval '11 minutes' WHERE id=$1", id)
+	assertPendingMessageIDs(t, q.GetOutgoingPendingMessages, nil, []int{id})
+	load()
+	if err := q.ClaimOutgoingMessage.Get(&second, id, version); err != nil || second != "" {
+		t.Fatalf("abandoned attempt was not stopped: %v", err)
+	}
+	assertPendingMessageIDs(t, q.GetOutgoingPendingMessages, nil, []int{next})
+	load()
+	failedAt := version
+	q.MarkMessagePendingForRetry.MustExec(uuid, failedAt)
+	load()
+	if err := q.ClaimOutgoingMessage.Get(&second, id, version); err != nil || second == "" || first == second {
+		t.Fatalf("explicit retry did not start a new attempt: %v", err)
+	}
+	assertWrites := func(result sql.Result, expected int64) {
+		t.Helper()
+		if n, err := result.RowsAffected(); err != nil || n != expected {
+			t.Fatalf("got %d writes, expected %d: %v", n, expected, err)
+		}
+	}
+	assertWrites(q.UpdateMessageStatus.MustExec("sent", uuid, first), 0)
+	assertWrites(q.UpdateMessageStatus.MustExec("sent", uuid, second), 1)
+	assertWrites(q.MarkMessagePendingForRetry.MustExec(uuid, failedAt), 0)
+	assertPendingMessageIDs(t, q.GetOutgoingPendingMessages, nil, []int{next})
+}
+
+func TestRetryCannotOvertakeAnActiveDispatch(t *testing.T) {
+	db := testutil.NewDB(t, "dispatch_retry_order")
+	m := Manager{db: db}
+	if err := dbutil.ScanSQLFile("queries.sql", &m.q, db, efs); err != nil {
+		t.Fatal(err)
+	}
+	conv, _, sender := seedOutgoingOrderTest(t, db)
+	a := insertPendingMessage(t, db, conv, sender, "first")
+	b := insertPendingMessage(t, db, conv, sender, "second")
+	load := func(id int) models.Message {
+		t.Helper()
+		var msg models.Message
+		if err := db.Get(&msg, "SELECT id, uuid, conversation_id, updated_at FROM conversation_messages WHERE id=$1", id); err != nil {
+			t.Fatal(err)
+		}
+		return msg
+	}
+	db.MustExec("UPDATE conversation_messages SET status='failed' WHERE id=$1", a)
+	db.MustExec("UPDATE conversation_messages SET meta='null'::jsonb WHERE id=$1", b)
+	first, second := load(a), load(b)
+	assertPendingMessageIDs(t, m.q.GetOutgoingPendingMessages, nil, []int{b})
+	m.q.MarkMessagePendingForRetry.MustExec(first.UUID, first.UpdatedAt)
+	if _, err := m.claimOutgoing(second); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("stale scan bypassed a retry: %v", err)
+	}
+	db.MustExec("UPDATE conversation_messages SET status='failed' WHERE id=$1", a)
+	token, err := m.claimOutgoing(second)
+	if err != nil || token == "" {
+		t.Fatalf("cannot claim second message: %v", err)
+	}
+	first = load(a)
+	m.q.MarkMessagePendingForRetry.MustExec(first.UUID, first.UpdatedAt)
+	assertPendingMessageIDs(t, m.q.GetOutgoingPendingMessages, nil, nil)
+	if _, err := m.claimOutgoing(load(a)); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("retry bypassed active dispatch: %v", err)
+	}
+	m.q.UpdateMessageStatus.MustExec("sent", second.UUID, token)
+	assertPendingMessageIDs(t, m.q.GetOutgoingPendingMessages, nil, []int{a})
+}
+
+func TestOutgoingWakeCoalescesBursts(t *testing.T) {
+	m := &Manager{outgoingWake: make(chan struct{}, 1)}
+	for range 20 {
+		m.wakeOutgoing()
+	}
+	if len(m.outgoingWake) != 1 {
+		t.Fatal("expected a single pending wake")
+	}
 }
 
 func seedOutgoingOrderTest(t *testing.T, db *sqlx.DB) (int, int, int) {
@@ -77,7 +183,7 @@ func assertPendingMessageIDs(t *testing.T, stmt *sqlx.Stmt, processing, want []i
 		processing = []int{}
 	}
 	var messages []models.Message
-	if err := stmt.Select(&messages, pq.Array(processing)); err != nil {
+	if err := stmt.Select(&messages, pq.Array(processing), 100); err != nil {
 		t.Fatalf("selecting pending messages: %v", err)
 	}
 	if len(messages) != len(want) {

@@ -49,7 +49,7 @@ func TestChangeLiveChatMessagePreservesPaginationAndPreviews(t *testing.T) {
 		t.Helper()
 		var msg models.Message
 		if err := db.Get(&msg, `INSERT INTO conversation_messages (conversation_id, type, status, sender_id, sender_type, content, text_content, content_type, private, created_at)
-			VALUES ($1, 'outgoing', 'sent', $2, 'agent', $3, $3, 'text', $4, NOW() - $5::interval) RETURNING uuid, created_at`, conv.ID, agent.ID, content, private, age); err != nil {
+			VALUES ($1, 'outgoing', 'sent', $2, 'agent', $3, $3, 'text', $4, NOW() - $5::interval) RETURNING id, uuid, created_at`, conv.ID, agent.ID, content, private, age); err != nil {
 			t.Fatal(err)
 		}
 		if err := m.UpdateConversationLastMessage(conv.ID, conv.UUID, content, models.SenderTypeAgent, models.MessageOutgoing, private, msg.CreatedAt, agent.ID); err != nil {
@@ -83,6 +83,11 @@ func TestChangeLiveChatMessagePreservesPaginationAndPreviews(t *testing.T) {
 		t.Fatalf("incorrect preview after edit: %v, %v", chat, err)
 	}
 
+	changes, err := m.PublicMessageChanges(conv.UUID, older.ID, true)
+	if err != nil || changes == nil || len(*changes) != 1 || (*changes)[0].UUID != target.UUID ||
+		(*changes)[0].TextContent != editedText || (*changes)[0].EditedAt == nil {
+		t.Fatalf("missed offline edit: %v, %v", changes, err)
+	}
 	recall, err := m.ChangeLiveChatMessage(conv.UUID, target.UUID, agent, "", true)
 	if err != nil || recall["recalled_at"] == nil || recall["content"] != "" {
 		t.Fatalf("incorrect recall result: %v, %v", recall, err)
@@ -93,6 +98,17 @@ func TestChangeLiveChatMessagePreservesPaginationAndPreviews(t *testing.T) {
 	}
 	if _, err := m.GetMessage(target.UUID); err == nil {
 		t.Fatal("recalled message remained available by UUID")
+	}
+	for _, widget := range []bool{true, false} {
+		changes, err = m.PublicMessageChanges(conv.UUID, older.ID, widget)
+		if err != nil || changes == nil || len(*changes) != 1 || (*changes)[0].RecalledAt == nil ||
+			(*changes)[0].Content != "" || (*changes)[0].TextContent != "" {
+			t.Fatalf("missed or unredacted offline recall: %v, %v", changes, err)
+		}
+	}
+	window, more, err := m.MessageWindow(conv.UUID, 0, 2, nil, nil, true)
+	if err != nil || !more || len(window) != 2 || window[1].UUID != target.UUID || window[1].Total != 0 {
+		t.Fatalf("bad first cursor window: %v, %v", window, err)
 	}
 	private := false
 	visible, _, err := m.GetConversationMessages(conv.UUID, 1, 10, &private, nil)
@@ -108,8 +124,20 @@ func TestChangeLiveChatMessagePreservesPaginationAndPreviews(t *testing.T) {
 	if err != nil || len(slots) != 1 || slots[0].UUID != older.UUID {
 		t.Fatalf("agent pagination skipped the previous message: %#v, %v", slots, err)
 	}
+	insert("new message during pagination", "-1 min", true)
+	window, more, err = m.MessageWindow(conv.UUID, window[1].ID, 2, nil, nil, true)
+	if err != nil || more || len(window) != 1 || window[0].UUID != older.UUID {
+		t.Fatalf("bad window after recalled anchor: %v, %v", window, err)
+	}
 	if _, err := m.ChangeLiveChatMessage(conv.UUID, older.UUID, agent, "", true); err != nil {
 		t.Fatalf("recall was incorrectly limited to five minutes: %v", err)
+	}
+	db.MustExec("UPDATE conversation_messages SET meta = jsonb_build_object('deleted_at', NOW()) WHERE id = $1", note.ID)
+	if patches, err := m.PublicMessageChanges(conv.UUID, older.ID, false); err != nil || patches != nil {
+		t.Fatalf("a deleted private note must refresh staff history: %v, %v", patches, err)
+	}
+	if patches, err := m.PublicMessageChanges(conv.UUID, older.ID, true); err != nil || patches == nil || len(*patches) != 2 {
+		t.Fatalf("private deletion affected visitor patches: %v, %v", patches, err)
 	}
 }
 

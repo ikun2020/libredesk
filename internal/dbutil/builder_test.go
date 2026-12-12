@@ -33,6 +33,16 @@ func build(t *testing.T, filtersJSON string) (string, []any, error) {
 	return BuildPaginatedQuery("SELECT 1 FROM conversations WHERE 1=1", nil, PaginationOptions{Page: 1, PageSize: 30}, filtersJSON, testAllowed, testRenderers)
 }
 
+func TestStableInboxOrder(t *testing.T) {
+	for _, order := range []string{"ASC", "DESC"} {
+		opts := PaginationOptions{Page: 2, PageSize: 30, OrderBy: "conversations.created_at", Order: order, StableConversationOrder: true}
+		query, _, err := BuildPaginatedQuery("SELECT * FROM conversations WHERE 1=1", nil, opts, "", testAllowed, nil)
+		if err != nil || !strings.Contains(query, "ORDER BY conversations.created_at "+order+" NULLS LAST, conversations.id "+order) {
+			t.Fatalf("unexpected ordering for %s: %s (%v)", order, query, err)
+		}
+	}
+}
+
 func TestLegacyFlatArrayIsAnded(t *testing.T) {
 	q, args, err := build(t, `[{"model":"conversations","field":"status_id","operator":"equals","value":"1"},{"model":"conversations","field":"priority_id","operator":"equals","value":"2"}]`)
 	if err != nil {

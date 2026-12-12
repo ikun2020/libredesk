@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -51,6 +52,10 @@ type ConversationTask struct {
 type Engine struct {
 	rules                   []models.Rule
 	rulesMu                 sync.RWMutex
+	reloadMu                sync.Mutex
+	retryTimer              *time.Timer
+	retryDelay              time.Duration
+	rulesReady              chan struct{}
 	q                       queries
 	lo                      *logf.Logger
 	i18n                    *i18n.I18n
@@ -76,7 +81,7 @@ type Opts struct {
 type conversationStore interface {
 	ApplyAction(action models.RuleAction, conversation cmodels.Conversation, user umodels.User) error
 	GetConversation(teamID int, uuid, refNum string) (cmodels.Conversation, error)
-	GetConversationsCreatedAfter(after time.Time, afterID, limit int) ([]cmodels.ConversationRef, error)
+	GetConversationsCreatedAfter(after time.Time, afterID, limit int) ([]cmodels.Conversation, error)
 }
 
 type queries struct {
@@ -99,6 +104,7 @@ func New(opt Opts) (*Engine, error) {
 			lo:                      opt.Lo,
 			i18n:                    opt.I18n,
 			taskQueue:               make(chan ConversationTask, MaxQueueSize),
+			rulesReady:              make(chan struct{}),
 			timeTriggerLookbackDays: opt.TimeTriggerLookbackDays,
 		}
 	)
@@ -106,7 +112,9 @@ func New(opt Opts) (*Engine, error) {
 		return nil, err
 	}
 	e.q = q
-	e.rules = e.queryRules()
+	e.retryTimer = time.NewTimer(0)
+	// A failed initial read schedules a retry. Queued events wait for the first snapshot.
+	_ = e.reloadRules()
 	return e, nil
 }
 
@@ -120,35 +128,76 @@ func (e *Engine) SetSystemUserID(id int) {
 	e.systemUserID = id
 }
 
-// ReloadRules reloads automation rules from DB.
-func (e *Engine) ReloadRules() {
+// ReloadRules reports a saved change that could not take effect yet.
+func (e *Engine) ReloadRules() error {
+	if err := e.reloadRules(); err != nil {
+		return envelope.NewError(envelope.GeneralError, e.i18n.T("automation.reloadPending"), nil)
+	}
+	return nil
+}
+
+// Serialize refreshes without blocking workers using the last good snapshot.
+func (e *Engine) reloadRules() error {
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+
+	rules, err := e.queryRules()
+	if err != nil {
+		e.retryDelay = min(time.Minute, max(time.Second, 2*e.retryDelay))
+		e.retryTimer.Reset(e.retryDelay)
+		e.lo.Error("automation rules refresh failed, retaining previous rules and retrying", "error", err, "retry_in", e.retryDelay, "loaded", e.rules != nil)
+		return err
+	}
+	e.retryTimer.Stop()
+	if e.retryDelay > 0 {
+		e.lo.Info("automation rules refresh recovered", "rules_count", len(rules))
+		e.retryDelay = 0
+	}
 	e.rulesMu.Lock()
-	defer e.rulesMu.Unlock()
-	e.lo.Debug("reloading automation engine rules")
-	e.rules = e.queryRules()
+	if e.rules == nil {
+		close(e.rulesReady)
+	}
+	e.rules = rules
+	e.rulesMu.Unlock()
+	return nil
 }
 
 // Run starts the Engine with a worker pool to evaluate rules based on events.
 func (e *Engine) Run(ctx context.Context, workerCount int) {
-	// Spawn worker pool.
-	for i := 0; i < workerCount; i++ {
-		e.wg.Add(1)
-		go e.worker(ctx)
-	}
-
-	// Hourly ticker for timed triggers.
+	ready := e.rulesReady
+	defer e.retryTimer.Stop()
 	ticker := time.NewTicker(1 * time.Hour)
-	defer func() {
-		ticker.Stop()
-	}()
+	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-ready:
+			ready = nil
+			e.closedMu.RLock()
+			if e.closed {
+				e.closedMu.RUnlock()
+				return
+			}
+			for i := 0; i < workerCount; i++ {
+				e.wg.Add(1)
+				go e.worker(ctx)
+			}
+			e.closedMu.RUnlock()
+		case <-e.retryTimer.C:
+			_ = e.reloadRules()
 		case <-ticker.C:
 			e.lo.Info("queuing time triggers")
-			e.taskQueue <- ConversationTask{taskType: TimeTrigger}
+			e.closedMu.RLock()
+			if !e.closed {
+				select {
+				case e.taskQueue <- ConversationTask{taskType: TimeTrigger}:
+				default:
+					e.lo.Warn("automation queue full, skipping time trigger")
+				}
+			}
+			e.closedMu.RUnlock()
 		}
 	}
 }
@@ -219,9 +268,7 @@ func (e *Engine) ToggleRule(id int) (models.RuleRecord, error) {
 		e.lo.Error("error toggling rule", "error", err)
 		return models.RuleRecord{}, envelope.NewError(envelope.GeneralError, e.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
-	// Reload rules.
-	e.ReloadRules()
-	return result, nil
+	return result, e.ReloadRules()
 }
 
 // UpdateRule updates an existing rule.
@@ -234,9 +281,7 @@ func (e *Engine) UpdateRule(id int, rule models.RuleRecord) (models.RuleRecord, 
 		e.lo.Error("error updating rule", "error", err)
 		return models.RuleRecord{}, envelope.NewError(envelope.GeneralError, e.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
-	// Reload rules.
-	e.ReloadRules()
-	return result, nil
+	return result, e.ReloadRules()
 }
 
 // CreateRule creates a new rule.
@@ -249,9 +294,7 @@ func (e *Engine) CreateRule(rule models.RuleRecord) (models.RuleRecord, error) {
 		e.lo.Error("error creating rule", "error", err)
 		return models.RuleRecord{}, envelope.NewError(envelope.GeneralError, e.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
-	// Reload rules.
-	e.ReloadRules()
-	return result, nil
+	return result, e.ReloadRules()
 }
 
 // DeleteRule deletes a rule by ID.
@@ -260,9 +303,7 @@ func (e *Engine) DeleteRule(id int) error {
 		e.lo.Error("error deleting rule", "error", err)
 		return envelope.NewError(envelope.GeneralError, e.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
-	// Reload rules.
-	e.ReloadRules()
-	return nil
+	return e.ReloadRules()
 }
 
 // UpdateRuleWeights updates the weights of the automation rules.
@@ -273,9 +314,7 @@ func (e *Engine) UpdateRuleWeights(weights map[int]int) error {
 			return envelope.NewError(envelope.GeneralError, e.i18n.T("globals.messages.somethingWentWrong"), nil)
 		}
 	}
-	// Reload rules.
-	e.ReloadRules()
-	return nil
+	return e.ReloadRules()
 }
 
 // UpdateRuleExecutionMode updates the execution mode for a type of rule.
@@ -284,9 +323,7 @@ func (e *Engine) UpdateRuleExecutionMode(ruleType, mode string) error {
 		e.lo.Error("error updating rule execution mode", "error", err)
 		return envelope.NewError(envelope.GeneralError, e.i18n.T("globals.messages.somethingWentWrong"), nil)
 	}
-	// Reload rules.
-	e.ReloadRules()
-	return nil
+	return e.ReloadRules()
 }
 
 // EvaluateMessageRules evaluates content against the message that raised the event,
@@ -426,6 +463,13 @@ func (e *Engine) handleTimeTrigger() {
 			break
 		}
 		for _, ref := range refs {
+			// Read full details only for potential matches. Evaluate again on the
+			// fresh conversation so changes since the batch read can cancel actions.
+			if !slices.ContainsFunc(rules, func(rule models.Rule) bool {
+				return e.matchesRule(rule, ref, nil)
+			}) {
+				continue
+			}
 			conversation, err := e.conversationStore.GetConversation(0, ref.UUID, "")
 			if err != nil {
 				e.lo.Error("error fetching conversation for time trigger", "uuid", ref.UUID, "error", err)
@@ -470,22 +514,23 @@ func (e *Engine) isSuppressed(conversationUUID string) bool {
 }
 
 // queryRules fetches automation rules from the database.
-func (e *Engine) queryRules() []models.Rule {
+func (e *Engine) queryRules() ([]models.Rule, error) {
 	var (
 		rules         []models.RuleRecord
-		filteredRules []models.Rule
+		filteredRules = make([]models.Rule, 0)
 	)
 	err := e.q.GetEnabledRules.Select(&rules)
 	if err != nil {
-		e.lo.Error("error fetching automation rules", "error", err)
-		return filteredRules
+		return nil, err
 	}
 
 	for _, rule := range rules {
 		var rulesBatch []models.Rule
-		if err := json.Unmarshal([]byte(rule.Rules), &rulesBatch); err != nil {
-			e.lo.Error("error unmarshalling rule JSON", "error", err)
-			continue
+		if err := json.Unmarshal(rule.Rules, &rulesBatch); err != nil {
+			return nil, fmt.Errorf("decoding automation rule %d: %w", rule.ID, err)
+		}
+		if rulesBatch == nil {
+			return nil, fmt.Errorf("automation rule %d has null rules", rule.ID)
 		}
 		// Set values from DB.
 		for i := range rulesBatch {
@@ -496,7 +541,7 @@ func (e *Engine) queryRules() []models.Rule {
 		}
 		filteredRules = append(filteredRules, rulesBatch...)
 	}
-	return filteredRules
+	return filteredRules, nil
 }
 
 // filterRulesByType filters rules by type and event.

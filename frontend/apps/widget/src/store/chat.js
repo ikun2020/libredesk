@@ -7,6 +7,21 @@ import { TYPING_RECEIVE_TIMEOUT } from '@shared-ui/composables/useTypingIndicato
 import MessageCache from '@main/utils/conversation-message-cache.js'
 import { useUserStore } from './user.js'
 
+// Widget history cursors are ordered by (created_at, id), including sub-millisecond timestamps.
+const compareMessages = (a, b) =>
+  compareMessageEditTimes(a.created_at, b.created_at) || a.id - b.id
+
+const messageBounds = (messages) => {
+  let oldest, newest
+  for (const { id, created_at } of messages) {
+    if (!(id > 0)) continue
+    const cursor = { id, created_at }
+    if (!oldest || compareMessages(cursor, oldest) < 0) oldest = cursor
+    if (!newest || compareMessages(cursor, newest) > 0) newest = cursor
+  }
+  return { oldest, newest }
+}
+
 export const useChatStore = defineStore('chat', () => {
   const userStore = useUserStore()
   const previewUnreadUUID = ref(null)
@@ -25,8 +40,26 @@ export const useChatStore = defineStore('chat', () => {
   const hasOlderMessages = computed(() => history.value.beforeID > 0)
   const messageCacheVersion = ref(0)
   const conversationPreviewUpdates = new WeakMap()
-  let messageUpdateVersion = 0
+  const pendingMessages = new Map()
+  const messageReads = new Set()
+  const listReads = new Set()
+  let pendingSequence = 0
   let conversationLoadVersion = 0
+
+  // Only retain live changes while a request for this conversation is outstanding.
+  const trackMessages = (conversationUUID) => {
+    const read = { conversationUUID, arrivals: [], updates: [] }
+    messageReads.add(read)
+    return read
+  }
+  const recordChange = (conversationUUID, message, update) => {
+    for (const dirty of listReads) dirty.add(conversationUUID)
+    for (const read of messageReads) {
+      if (read.conversationUUID !== conversationUUID) continue
+      if (message) read.arrivals.push(message)
+      if (update) read.updates.push(update)
+    }
+  }
 
   const getCurrentConversationMessages = computed(() => {
     messageCacheVersion.value // Force reactivity tracking
@@ -64,7 +97,7 @@ export const useChatStore = defineStore('chat', () => {
     conv.last_message = {
       uuid: message.uuid,
       attachments: message.attachments || [],
-      content: message.text_content !== '' ? message.text_content : message.content,
+      content: message.text_content || message.content,
       created_at: message.created_at,
       status: message.status,
       author: {
@@ -87,8 +120,9 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   const addMessageToConversation = (conversationUUID, message) => {
+    if (messageCache.value.hasMessage(conversationUUID, message.uuid)) return
     messageCache.value.addMessage(conversationUUID, message)
-    messageUpdateVersion++
+    recordChange(conversationUUID, message)
     messageCacheVersion.value++ // Trigger reactivity
     const shouldIncrementUnread = ['agent', 'ai_assistant'].includes(message.author?.type)
     updateConversationListLastMessage(conversationUUID, message, shouldIncrementUnread)
@@ -108,10 +142,11 @@ export const useChatStore = defineStore('chat', () => {
         active_at: null
       },
       attachments: [],
-      uuid: `pending-${Date.now()}`,
+      uuid: `pending-${++pendingSequence}`,
       status: files.length > 0 ? 'uploading' : 'sending',
       created_at: new Date().toISOString()
     }
+    pendingMessages.set(pendingMessage.uuid, { conversationUUID, message: pendingMessage, sameSession: sessionGuard() })
     messageCache.value.addMessage(conversationUUID, pendingMessage)
     messageCacheVersion.value++ // Trigger reactivity
 
@@ -121,25 +156,42 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   const replaceMessage = (conversationUUID, msgID, actualMessage) => {
-    messageCache.value.updateMessage(conversationUUID, msgID, actualMessage)
+    const cache = messageCache.value
+    const pending = pendingMessages.get(msgID)
+    if (pending) {
+      if (pending.conversationUUID !== conversationUUID || !pending.sameSession() ||
+        !actualMessage.uuid || (actualMessage.conversation_uuid && actualMessage.conversation_uuid !== conversationUUID)) return
+      pendingMessages.delete(msgID)
+      // A snapshot or websocket echo may have supplied the permanent UUID first.
+      cache.removeMessage(conversationUUID, msgID)
+      cache.addMessage(conversationUUID, actualMessage)
+    } else {
+      // CSAT and handoff updates only patch an existing message. A late send
+      // acknowledgement from a previous session has no pending entry here.
+      if (actualMessage.uuid !== msgID || !cache.hasMessage(conversationUUID, msgID)) return
+      cache.updateMessage(conversationUUID, msgID, actualMessage)
+    }
+    recordChange(conversationUUID, actualMessage)
     messageCacheVersion.value++ // Trigger reactivity
     updateConversationListLastMessage(conversationUUID, actualMessage)
   }
 
   const removeMessage = (conversationUUID, msgID) => {
+    const pending = pendingMessages.get(msgID)
+    if (pending && pending.conversationUUID !== conversationUUID) return
+    pendingMessages.delete(msgID)
     messageCache.value.removeMessage(conversationUUID, msgID)
     messageCacheVersion.value++ // Trigger reactivity
+    if (pending && conversations.value?.find(c => c.uuid === conversationUUID)?.last_message?.uuid === msgID) {
+      const latest = messageCache.value.getLatestMessage(conversationUUID)
+      if (latest) updateConversationListLastMessage(conversationUUID, latest)
+    }
   }
 
-  const applyMessageUpdate = (update) => {
-    const {
-      conversation_uuid: conversationUUID,
-      uuid, content, text_content, content_type, updated_at, edited_at, recalled_at,
-      conversation_last_message, unread_message_count
-    } = update
-    if (!conversationUUID || !uuid || !updated_at) return
-    messageUpdateVersion++
-
+  // Offline changes contain only public message fields, without live unread
+  // counts or author details. Never add a bubble from an edit alone.
+  const patchCachedMessage = (conversationUUID, update) => {
+    const { uuid, content, text_content, content_type, updated_at, edited_at, recalled_at } = update
     const patch = { content, text_content, content_type, updated_at, edited_at }
     const message = messageCache.value.getMessage(conversationUUID, uuid)
     const staleMessage = compareMessageEditTimes(message?.updated_at, updated_at) > 0
@@ -150,7 +202,17 @@ export const useChatStore = defineStore('chat', () => {
       messageCache.value.updateMessage(conversationUUID, uuid, patch)
       messageCacheVersion.value++
     }
+    return { patch, staleMessage }
+  }
 
+  const applyMessageUpdate = (update) => {
+    const {
+      conversation_uuid: conversationUUID, uuid, updated_at, recalled_at,
+      conversation_last_message, unread_message_count
+    } = update
+    if (!conversationUUID || !uuid || !updated_at) return
+    recordChange(conversationUUID, null, update)
+    const { patch, staleMessage } = patchCachedMessage(conversationUUID, update)
     const conversation = conversations.value?.find(({ uuid }) => uuid === conversationUUID)
     if (!conversation) return
 
@@ -190,17 +252,6 @@ export const useChatStore = defineStore('chat', () => {
       : token === userStore.userSessionToken)
   }
 
-  // Retry a snapshot that raced a live message, edit, or recall.
-  const fetchAfterMessageUpdates = async (request, isCurrent) => {
-    let response, version
-    do {
-      version = messageUpdateVersion
-      response = await request()
-      if (!isCurrent()) return null
-    } while (version !== messageUpdateVersion)
-    return response
-  }
-
   const loadConversation = async (conversationUUID, force = false, silent = false) => {
     if (!conversationUUID) return false
     if (silent && isLoadingConversation.value) return true
@@ -212,35 +263,76 @@ export const useChatStore = defineStore('chat', () => {
     const version = ++conversationLoadVersion
     const sameSession = sessionGuard()
     const isCurrent = () => version === conversationLoadVersion && sameSession()
+    const previous = silent && currentConversation.value?.uuid === conversationUUID ? history.value : null
+    const read = trackMessages(conversationUUID)
     try {
       if (!silent) {
         isLoadingConversation.value = true
         failedConversationUUID.value = null
       }
-      const snapshot = await fetchAfterMessageUpdates(async () => {
-        const { data: { data } } = await api.getChatConversation(conversationUUID)
-        const messages = [...data.messages]
-        let boundary = data
-        let pages = 1
-        // On reconnect, refresh the pages already loaded so missed edits and recalls are reflected.
-        while (silent && isCurrent() && currentConversation.value?.uuid === conversationUUID &&
-          pages < history.value.pages && boundary.has_more_messages && boundary.next_before_id) {
-          const response = await api.getOlderChatMessages(conversationUUID, boundary.next_before_id)
-          boundary = response.data.data
-          messages.push(...boundary.messages)
-          pages++
-        }
-        return { data, messages, boundary, pages }
-      }, isCurrent)
-      if (!snapshot || !isCurrent()) return false
-      const { data, messages, boundary, pages } = snapshot
+      const fromID = previous?.oldest?.id
+      const getDetail = () => fromID
+        ? api.getChatConversation(conversationUUID, fromID)
+        : api.getChatConversation(conversationUUID)
+      let data = (await getDetail()).data.data
+      if (!isCurrent()) return false
+      // Older servers don't report offline edits. Retry a raced first page once,
+      // then replay any live edits below, even under continuous traffic.
+      if (!Array.isArray(data.message_changes) && read.updates.length) {
+        data = (await getDetail()).data.data
+        if (!isCurrent()) return false
+      }
+      const incremental = fromID && Array.isArray(data.message_changes)
+      // Only a previous HTTP snapshot proves continuity. A recent websocket
+      // message or a send acknowledgement could be separated from it by a gap.
+      const target = incremental ? previous.newest : previous?.oldest
+      const fetched = [...data.messages]
+      let boundary = data
+      let pages = 1
+      while (previous && boundary.has_more_messages && boundary.next_before_id) {
+        const tail = fetched.at(-1)
+        if (target && tail?.id ? compareMessages(tail, target) <= 0 : pages >= previous.pages) break
+        const beforeID = boundary.next_before_id
+        boundary = (await api.getOlderChatMessages(conversationUUID, beforeID)).data.data
+        if (!isCurrent()) return false
+        if (boundary.next_before_id === beforeID) throw new Error('History cursor did not advance')
+        fetched.push(...boundary.messages)
+        pages++
+      }
+      const bounds = messageBounds(fetched)
+      const keepHistory = incremental && boundary.has_more_messages && bounds.oldest &&
+        compareMessages(bounds.oldest, previous.oldest) >= 0
       const conversation = data.conversation
       conversation.business_hours_id = data.business_hours_id
       conversation.working_hours_utc_offset = data.working_hours_utc_offset
       setCurrentConversation(conversation)
-      replaceMessages(messages, boundary, pages)
+      if (keepHistory) {
+        previous.newest = bounds.newest
+        // Refresh signed media URLs on overlapping rows, leaving the rest of
+        // the viewed history and any concurrent older-page request in place.
+        const cache = messageCache.value
+        for (const message of fetched) {
+          const current = cache.getMessage(conversationUUID, message.uuid)
+          if (!current) cache.addMessage(conversationUUID, message)
+          else if (compareMessageEditTimes(current.updated_at, message.updated_at) <= 0) {
+            cache.updateMessage(conversationUUID, message.uuid, message)
+          }
+        }
+        messageCacheVersion.value++
+      } else {
+        replaceMessages([...fetched, ...read.arrivals], boundary, pages, bounds)
+      }
+      if (incremental) {
+        for (const change of data.message_changes) {
+          if (!change.conversation_uuid || change.conversation_uuid === conversationUUID) {
+            patchCachedMessage(conversationUUID, change)
+          }
+        }
+      }
+      for (const update of read.updates) patchCachedMessage(conversationUUID, update)
       const listItem = conversations.value?.find(({ uuid }) => uuid === conversationUUID)
-      if (listItem && conversation.last_message) {
+      if (listItem && conversation.last_message && !read.arrivals.length && !read.updates.length &&
+        !pendingMessages.has(listItem.last_message?.uuid)) {
         listItem.last_message = conversation.last_message
       }
     } catch (error) {
@@ -249,24 +341,29 @@ export const useChatStore = defineStore('chat', () => {
       console.error('Error fetching conversation:', error)
       return false
     } finally {
+      messageReads.delete(read)
       if (version === conversationLoadVersion) isLoadingConversation.value = false
     }
     return true
   }
 
-  const replaceMessages = (newMessages, boundary = {}, pages = 1) => {
+  const replaceMessages = (newMessages, boundary = {}, pages = 1, bounds) => {
     const convId = currentConversation.value?.uuid
-    if (!convId) return
-    if (Array.isArray(newMessages)) {
-      messageCache.value.purgeConversation(convId)
-      messageCache.value.addMessages(convId, newMessages, 1, 1)
-      history.value = {
-        beforeID: boundary.has_more_messages ? boundary.next_before_id : 0,
-        pages,
-        loading: false
+    if (!convId || !Array.isArray(newMessages)) return
+    messageCache.value.purgeConversation(convId)
+    messageCache.value.addMessages(convId, newMessages, 1, 1)
+    for (const pending of pendingMessages.values()) {
+      if (pending.conversationUUID === convId && pending.sameSession()) {
+        messageCache.value.addMessage(convId, pending.message)
       }
     }
-    messageCacheVersion.value++ // Trigger reactivity
+    history.value = {
+      beforeID: boundary.has_more_messages ? boundary.next_before_id : 0,
+      pages,
+      loading: false,
+      ...(bounds || messageBounds(newMessages))
+    }
+    messageCacheVersion.value++
   }
 
   const clearMessages = () => {
@@ -282,22 +379,23 @@ export const useChatStore = defineStore('chat', () => {
     page.loading = true
     const sameSession = sessionGuard()
     const isCurrent = () => history.value === page && sameSession()
+    const read = trackMessages(conversationUUID)
     try {
-      const response = await fetchAfterMessageUpdates(
-        () => api.getOlderChatMessages(conversationUUID, beforeID),
-        isCurrent
-      )
-      if (!response || !isCurrent()) return null
+      const response = await api.getOlderChatMessages(conversationUUID, beforeID)
+      if (!isCurrent()) return null
       const { messages, has_more_messages, next_before_id } = response.data.data
       page.pages++
       page.beforeID = has_more_messages ? next_before_id : 0
+      page.oldest = messageBounds(messages).oldest || page.oldest
       messageCache.value.addMessages(conversationUUID, messages, page.pages, page.pages)
+      for (const update of read.updates) patchCachedMessage(conversationUUID, update)
       messageCacheVersion.value++
       return true
     } catch (error) {
       console.error('Error fetching older messages:', error)
       return false
     } finally {
+      messageReads.delete(read)
       page.loading = false
     }
   }
@@ -346,21 +444,38 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     const sameSession = sessionGuard()
+    const dirty = new Set()
+    listReads.add(dirty)
     try {
       if (!silent) isLoadingConversations.value = true
-      const response = await fetchAfterMessageUpdates(api.getChatConversations, sameSession)
-      if (!response || !sameSession()) return false
-      conversations.value = response.data.data || []
+      let response = await api.getChatConversations()
+      if (!sameSession()) return false
+      // Refresh counts once. If traffic continues, keep the live summaries
+      // for the affected conversations without blocking the rest of the list.
+      if (dirty.size) {
+        dirty.clear()
+        response = await api.getChatConversations()
+        if (!sameSession()) return false
+      }
+      const live = new Map((conversations.value || []).filter(c => dirty.has(c.uuid)).map(c => [c.uuid, c]))
+      conversations.value = (response.data.data || []).map(c => live.get(c.uuid) || c)
+      for (const pending of pendingMessages.values()) {
+        if (pending.sameSession()) updateConversationListLastMessage(pending.conversationUUID, pending.message)
+      }
       return true
     } catch {
       return false
     } finally {
+      listReads.delete(dirty)
       if (!silent && sameSession()) isLoadingConversations.value = false
     }
   }
 
   const resetSession = () => {
     setCurrentConversation(null)
+    pendingMessages.clear()
+    messageReads.clear()
+    listReads.clear()
     messageCache.value = new MessageCache(50)
     conversations.value = null
     isLoadingConversations.value = false
@@ -393,7 +508,7 @@ export const useChatStore = defineStore('chat', () => {
     if (data.reply_preview_dismissed_through) {
       const order = compareMessageEditTimes(data.reply_preview_dismissed_through, conversation?.reply_preview_dismissed_through)
       if (order < 0 || (order === 0 && data.reply_preview_dismissed_message_id <= conversation.reply_preview_dismissed_message_id)) return
-      messageUpdateVersion++
+      recordChange(data.uuid)
     }
 
     if (currentConversation.value?.uuid === data.uuid) {

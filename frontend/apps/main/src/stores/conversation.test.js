@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import { ref } from 'vue'
+import { reactive, ref } from 'vue'
 import { useConversationStore } from './conversation'
 import { useUsersStore } from '@main/stores/users'
 import { useNotificationStore } from '@main/stores/notification'
 import { WebSocketClient } from '@main/websocket'
 
 const { api, emit } = vi.hoisted(() => ({ emit: vi.fn(), api: {
+  getAllDrafts: vi.fn(),
   getConversationMessage: vi.fn(), getConversationMessages: vi.fn(), updateAssigneeLastSeen: vi.fn(),
   markConversationAsUnread: vi.fn(), getConversation: vi.fn(), getAllConversations: vi.fn(), getUsersCompact: vi.fn(),
   getAssignedConversations: vi.fn(), getTeamUnassignedConversations: vi.fn(),
@@ -17,7 +18,8 @@ vi.mock('@main/api', () => ({ default: api }))
 vi.mock('vue-router', () => ({ useRouter: () => ({
   currentRoute: ref({ name: 'inbox-conversation', params: { uuid: 'conversation-a' } })
 }) }))
-vi.mock('@main/stores/user', () => ({ useUserStore: () => ({ userID: 7, user: {}, can: () => true }) }))
+const testUser = reactive({ userID: 7, user: {}, can: () => true })
+vi.mock('@main/stores/user', () => ({ useUserStore: () => testUser }))
 vi.mock('@main/composables/useEmitter', () => ({ useEmitter: () => ({ emit }) }))
 vi.mock('@main/websocket', async importOriginal => ({
   ...await importOriginal(),
@@ -48,6 +50,37 @@ const setup = () => {
   store.conversations.data = [{ uuid: 'conversation-a', unread_message_count: 2, last_message_at: reply.created_at }]
   return store
 }
+
+describe('draft warmup', () => {
+  const draft = { conversation_uuid: 'conversation-a', type: 'reply', content: 'old' }
+  it('preserves newer edits and deletions made before the response', async () => {
+    const store = setup()
+    api.getAllDrafts.mockResolvedValueOnce({ data: { data: [draft, { ...draft, type: 'private_note' }] } })
+    const load = store.fetchAllDrafts()
+    store.setDraft('conversation-a', 'reply', { content: 'updated' })
+    store.removeDraft('conversation-a', 'private_note')
+    await load
+    expect(store.getDraft('conversation-a', 'reply').content).toBe('updated')
+    expect(store.getDraft('conversation-a', 'private_note')).toBeUndefined()
+  })
+
+  it('discards previous account drafts and ignores their late responses', async () => {
+    const store = setup()
+    const oldReady = store.draftsReady
+    store.setDraft('conversation-a', 'reply', draft)
+    api.getAllDrafts.mockResolvedValueOnce({ data: { data: [draft] } })
+    const load = store.fetchAllDrafts()
+    try {
+      testUser.userID = 8
+      expect(store.draftsReady).not.toBe(oldReady)
+      await load
+      expect(store.conversationHasDraft('conversation-a')).toBe(false)
+      api.getAllDrafts.mockResolvedValueOnce({ data: { data: [] } })
+      await store.fetchAllDrafts()
+      await store.draftsReady
+    } finally { testUser.userID = 7 }
+  })
+})
 
 describe('recovering missed conversation messages', () => {
   const page = (results, page = 1, total_pages = 1) => ({ data: { data: { results, page, total_pages } } })
@@ -182,6 +215,101 @@ describe('recovering missed conversation messages', () => {
     await store.fetchNextMessages()
     expect(api.getConversationMessages.mock.calls.map(([, params]) => params.page)).toEqual([1, 2, 3, 4])
     expect(store.conversationMessages.map(message => message.uuid)).toEqual(['oldest-chat', older.uuid, activity.uuid])
+  })
+
+  it('clears a deleted private note and its files during staff history replay', async () => {
+    const store = setup()
+    store.conversation.data.inbox_channel = 'livechat'
+    const id = 'conversation-a'
+    const note = { ...oldMessage, private: true, content: 'private', attachments: [{ uuid: 'file' }] }
+    const cache = store.messages.data
+    cache.purgeConversation(id)
+    cache.addMessages(id, [reply], 1, 2)
+    cache.addMessages(id, [{ ...note }], 2, 2)
+    const deleted = { ...note, content: 'Deleted', meta: { deleted_at: reply.created_at }, attachments: null }
+    api.getConversationMessages
+      .mockResolvedValueOnce({ data: { data: { results: [reply], has_more: true } } })
+      .mockResolvedValueOnce({ data: { data: { results: [deleted], has_more: false } } })
+    await store.fetchMessages(id)
+    cache.mergeMessages(id, [note])
+    expect(cache.getMessage(id, note.uuid)).toMatchObject({ content: 'Deleted', attachments: [] })
+  })
+
+  it('checks ten cached pages once, applies offline changes and retains the older cursor', async () => {
+    const store = setup()
+    store.conversation.data.inbox_channel = 'livechat'
+    const cache = store.messages.data
+    const id = 'conversation-a'
+    cache.purgeConversation(id)
+    const rows = Array.from({ length: 300 }, (_, i) => ({
+      ...oldMessage, uuid: 'row-' + i, id: 400 - i, content: 'before'
+    }))
+    for (let p = 1; p <= 10; p++) cache.addMessages(id, rows.slice((p - 1) * 30, p * 30), p, 11)
+    api.getConversationMessages.mockResolvedValueOnce({ data: { data: {
+      results: rows.slice(0, 30), has_more: true, page: 1,
+      message_changes: [
+        { uuid: rows[223].uuid, edited_at: reply.created_at, content: 'corrected' },
+        { uuid: rows[299].uuid, recalled_at: reply.created_at }
+      ]
+    } } })
+    await store.fetchMessages(id)
+    expect(api.getConversationMessages).toHaveBeenCalledTimes(1)
+    expect(api.getConversationMessages.mock.calls[0][1].sync_from_id).toBe(101)
+    expect(store.conversationMessages).toHaveLength(299)
+    expect(cache.getMessage(id, rows[223].uuid).content).toBe('corrected')
+    api.getConversationMessages.mockResolvedValueOnce({ data: { data: { page: 11, results: [oldMessage], has_more: false } } })
+    await store.fetchNextMessages()
+    expect(api.getConversationMessages.mock.calls[1][1].before_id).toBe(101)
+    expect(store.currentConversationHasMoreMessages).toBe(false)
+  })
+
+  it('publishes a partial sync immediately but retries the missing gap on the next refresh', async () => {
+    const store = setup()
+    store.conversation.data.inbox_channel = 'livechat'
+    const newest = { data: { data: { results: [activity], page: 1, has_more: true, message_changes: [] } } }
+    api.getConversationMessages.mockResolvedValueOnce(newest).mockRejectedValueOnce({ response: { status: 403 } })
+    await store.fetchMessages('conversation-a')
+    expect(store.conversationMessages.map(m => m.id)).toEqual([1, 3])
+    expect(store.hasPendingMessages).toBe(true)
+    expect(store.messages.fetchingLatest).toBe(false)
+    api.getConversationMessages.mockResolvedValueOnce(newest).mockResolvedValueOnce({
+      data: { data: { results: [reply, oldMessage], page: 2, has_more: false } }
+    })
+    await store.fetchMessages('conversation-a')
+    expect(store.conversationMessages.map(m => m.id)).toEqual([1, 2, 3])
+    expect(store.hasPendingMessages).toBe(false)
+    expect(api.getConversationMessages.mock.calls.map(([, p]) => p.before_id)).toEqual([undefined, 3, undefined, 3])
+  })
+
+  it('preserves both offset boundaries on a partial legacy refresh, then resumes older pagination', async () => {
+    const store = setup()
+    const uuid = 'conversation-a'
+    const cache = store.messages.data
+    const older = { ...oldMessage, uuid: 'older', id: 4, created_at: '2025-12-30T00:00:00Z' }
+    cache.addMessages(uuid, [oldMessage], 1, 2)
+    api.getConversationMessages
+      .mockResolvedValueOnce(page([activity], 1, 3))
+      .mockRejectedValueOnce({ response: { status: 403 } })
+    await store.fetchMessages(uuid)
+    expect(store.conversationMessages.map(m => m.id)).toEqual([1, 3])
+    expect(store.hasPendingMessages).toBe(true)
+    expect(cache.getHistoryHead(uuid).id).toBe(1)
+    expect(cache.getBeforeID(uuid)).toBe(1)
+    expect(cache.getLastFetchedPage(uuid)).toBe(1)
+
+    api.getConversationMessages
+      .mockResolvedValueOnce(page([activity], 1, 3))
+      .mockResolvedValueOnce(page([reply, oldMessage], 2, 3))
+      .mockResolvedValueOnce(page([older], 3, 3))
+    await store.fetchMessages(uuid)
+    expect(store.conversationMessages.map(m => m.id)).toEqual([1, 2, 3])
+    expect(store.hasPendingMessages).toBe(false)
+    expect(cache.getHistoryHead(uuid).id).toBe(3)
+    expect(store.currentConversationHasMoreMessages).toBe(true)
+    await store.fetchNextMessages()
+    expect(store.conversationMessages.map(m => m.id)).toEqual([4, 1, 2, 3])
+    expect(store.currentConversationHasMoreMessages).toBe(false)
+    expect(api.getConversationMessages.mock.calls.map(([, p]) => p.page)).toEqual([1, 2, 1, 2, 3])
   })
 
   it('ignores older edits and keeps a recall ahead of in-flight history or edit responses', async () => {
@@ -909,7 +1037,7 @@ describe('conversation read state', () => {
     await store.updateConversationMessage(reply)
     api.getConversationMessages.mockResolvedValueOnce({ data: { data: { results: [oldMessage], page: 1, total_pages: 1 } } })
     await store.fetchMessages('conversation-a')
-    expect(api.getConversationMessages).toHaveBeenCalledWith('conversation-a', { page: 1, page_size: 30 })
+    expect(api.getConversationMessages).toHaveBeenCalledWith('conversation-a', { page: 1, page_size: 30, cursor: true })
     expect(store.conversationMessages.map(message => message.uuid)).toEqual([oldMessage.uuid, reply.uuid])
   })
 })

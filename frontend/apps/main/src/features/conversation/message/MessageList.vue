@@ -21,13 +21,14 @@
           <div
             v-for="row in messageRows"
             :key="row.message.render_key || row.message.uuid"
+            v-message-row-size="row.sizeKey"
             :data-message-uuid="row.message.uuid"
             :class="[row.spacingClass, { 'my-2': row.message.type === 'activity' }]"
           >
             <DaySeparator
               v-if="row.showDaySeparator"
               :date="row.message.created_at"
-              :label="formatDate(row.message.created_at)"
+              :label="row.day"
               class="mb-4"
             />
             <div v-if="!row.message.private && row.message.type !== 'activity'">
@@ -106,6 +107,7 @@ import { useBulkActionPermissions } from '@main/composables/useBulkActionPermiss
 import MessagesSkeleton from './MessagesSkeleton.vue'
 import { TypingIndicator } from '@shared-ui/components/TypingIndicator'
 import { useStickyScroll } from '@shared-ui/composables'
+import { messageRowSizeKey, useMessageRowSize } from '@shared-ui/composables/useMessageRowSize.js'
 import { delayedLoading } from '@main/utils/delayed-loading'
 
 const MENTION_TOP_OFFSET_RATIO = 0.25
@@ -115,13 +117,14 @@ const HIGHLIGHT_MS = 2500
 const OLDER_MESSAGES_SCROLL_DISTANCE = 48
 
 const route = useRoute()
-const { formatDate, isSameDay } = useWorkspaceDateTime()
+const { formatDate } = useWorkspaceDateTime()
 
 const conversationStore = useConversationStore()
 const userStore = useUserStore()
 const threadEl = ref(null)
 const { height: threadHeight } = useElementSize(threadEl)
 const contentEl = ref(null)
+const vMessageRowSize = useMessageRowSize(contentEl)
 const readMarkerEl = ref(null)
 const readReady = ref(false)
 const emitter = useEmitter()
@@ -372,19 +375,26 @@ watch(threadHeight, (height) => {
 
 watch([threadHeight, readReady, () => conversationStore.messages.fetchingLatest], fillShortThread, { flush: 'post' })
 
+// Reuse each date across appends while tracking workspace time-zone changes.
+const messageDays = new WeakMap()
 const messageRows = computed(() => {
   const messages = conversationStore.conversationMessages
+  let previousDay, groupWithNext = false
   return messages.map((message, index) => {
-    const groupWithPrev = canGroup(messages[index - 1], message)
-    const groupWithNext = canGroup(message, messages[index + 1])
+    const groupWithPrev = groupWithNext
+    groupWithNext = canGroup(message, messages[index + 1])
+    if (!messageDays.has(message)) messageDays.set(message, computed(() => formatDate(message.created_at)))
+    const day = messageDays.get(message).value
+    const showDaySeparator = !day || previousDay !== day
+    previousDay = day
     return {
       message,
+      day,
+      showDaySeparator,
       groupWithPrev,
       groupWithNext,
       spacingClass: getSpacingClass(index, groupWithPrev),
-      showDaySeparator:
-        index === 0 ||
-        !isSameDay(messages[index - 1].created_at, message.created_at)
+      sizeKey: messageRowSizeKey(message, index, messages.length)
     }
   })
 })

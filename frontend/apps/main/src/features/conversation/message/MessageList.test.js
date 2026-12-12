@@ -1,0 +1,147 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createApp, h, nextTick, reactive, ref } from 'vue'
+import mitt from 'mitt'
+import MessageList from './MessageList.vue'
+
+let store, route, app, host, observers
+const zone = ref('UTC')
+const formatDate = vi.fn(value => zone.value + value.slice(0, 10))
+vi.mock('vue-router', () => ({ useRoute: () => route }))
+vi.mock('@main/stores/conversation', () => ({ useConversationStore: () => store }))
+vi.mock('@main/stores/user', () => ({ useUserStore: () => ({ userID: 7 }) }))
+vi.mock('@main/composables/useBulkActionPermissions', () => ({ useBulkActionPermissions: () => ({}) }))
+vi.mock('@main/composables/useWorkspaceDateTime', () => ({ useWorkspaceDateTime: () => ({ formatDate }) }))
+vi.mock('@shared-ui/components/DaySeparator', () => ({
+  default: { props: ['label'], setup: props => () => h('time', props.label) }
+}))
+vi.mock('./MessageBubble.vue', () => ({
+  default: { props: ['message'], setup: props => () => h('span', props.message.content) }
+}))
+vi.mock('./ActivityMessageBubble.vue', () => ({ default: { render: () => null } }))
+vi.mock('./AssignSelfNudge.vue', () => ({ default: { render: () => null } }))
+vi.mock('@shared-ui/components/ScrollToBottomButton', () => ({ default: { render: () => null } }))
+
+const makeMessage = id => ({
+  uuid: 'msg-' + id, id, type: 'incoming', author: { id: 5 }, content_type: 'text',
+  created_at: '2026-11-17T10:00:00Z', content: 'Message ' + id
+})
+const rows = () => [...host.querySelectorAll('[data-message-uuid]')]
+const mount = async () => {
+  app = createApp(MessageList)
+  app.config.globalProperties.emitter = mitt()
+  app.mount(host)
+  await nextTick()
+  await vi.advanceTimersByTimeAsync(50)
+}
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  zone.value = 'UTC'
+  formatDate.mockClear()
+  route = reactive({ params: { uuid: 'conversation' }, query: {} })
+  store = reactive({
+    current: { uuid: 'conversation' }, messages: {}, conversation: {},
+    conversationMessages: Array.from({ length: 80 }, (_, index) => makeMessage(index + 1)),
+    updateAssigneeLastSeen: vi.fn()
+  })
+  observers = []
+  vi.stubGlobal('CSS', { supports: () => true, escape: value => value })
+  vi.stubGlobal('ResizeObserver', class {
+    constructor (callback) {
+      this.callback = callback
+      this.targets = new Set()
+      observers.push(this)
+    }
+    observe (el) { this.targets.add(el) }
+    unobserve (el) { this.targets.delete(el) }
+    disconnect () { this.targets.clear() }
+    measure (target, width, height) {
+      this.callback([{ target, contentRect: { width, height } }])
+    }
+  })
+  host = document.body.appendChild(document.createElement('div'))
+})
+
+afterEach(() => {
+  app?.unmount()
+  host.remove()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
+
+it('uses actual offscreen heights, remeasures after rotation or edits, and excludes media and recent rows', async () => {
+  store.conversationMessages[2].attachments = [{ uuid: 'image' }]
+  await mount()
+  const content = host.querySelector('.history-content')
+  const [first, second, image] = rows()
+  const observer = observers.find(o => o.targets.has(first))
+  expect(observer.targets.has(second)).toBe(true)
+  expect(observer.targets.has(image)).toBe(false)
+  expect(observer.targets.has(rows().at(-1))).toBe(false)
+  observer.measure(content, 400, 4000)
+  observer.measure(first, 0, 0)
+  expect(first.style.contentVisibility).not.toBe('auto')
+  observer.measure(first, 400, 82.5)
+  expect(first.style.contentVisibility).toBe('auto')
+  expect(first.style.containIntrinsicBlockSize).toBe('auto 82.5px')
+  expect(observer.targets.has(first)).toBe(false)
+  observer.measure(content, 300, 4000)
+  expect(first.style.contentVisibility).not.toBe('auto')
+  expect(observer.targets.has(first)).toBe(true)
+  observer.measure(first, 300, 120)
+  expect(first.style.containIntrinsicBlockSize).toBe('auto 120px')
+  Object.assign(store.conversationMessages[0], { updated_at: 'edited', content: 'Updated' })
+  await nextTick()
+  expect(rows()[0]).toBe(first)
+  expect(first.textContent).toContain('Updated')
+  expect(observer.targets.has(first)).toBe(true)
+  app.unmount()
+  app = null
+  expect(observer.targets.size).toBe(0)
+})
+
+it('appends without reformatting old days and still updates the labels when the workspace zone changes', async () => {
+  await mount()
+  const first = rows()[0]
+  expect(formatDate).toHaveBeenCalledTimes(80)
+  store.conversationMessages.push({ ...makeMessage(81), created_at: '2026-11-18T11:00:00Z' })
+  await nextTick()
+  expect(rows()).toHaveLength(81)
+  expect(rows()[0]).toBe(first)
+  expect(rows()[1].classList.contains('mt-1')).toBe(true)
+  expect(rows().at(-1).classList.contains('mt-4')).toBe(true)
+  expect(formatDate).toHaveBeenCalledTimes(81)
+  expect(host.querySelectorAll('time')).toHaveLength(2)
+  zone.value = 'updated'
+  await nextTick()
+  expect(first.querySelector('time').textContent).toBe('updated2026-11-17')
+})
+
+it('keeps a linked row addressable and only acknowledges the latest message at the visible marker', async () => {
+  await mount()
+  const content = host.querySelector('.history-content')
+  const thread = content.parentElement
+  const marker = content.lastElementChild
+  const linked = rows()[8]
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+  Object.defineProperty(thread, 'clientHeight', { value: 400 })
+  Object.defineProperty(linked, 'offsetTop', { value: 1300 })
+  thread.getBoundingClientRect = () => ({ height: 400, top: 0, bottom: 400 })
+  marker.getBoundingClientRect = () => ({ height: 1, top: 600, bottom: 601 })
+  route.query.scrollTo = linked.dataset.messageUuid
+  await nextTick()
+  await vi.advanceTimersByTimeAsync(120)
+  expect(thread.scrollTop).toBe(1200)
+  expect(linked.classList.contains('highlight-mention')).toBe(true)
+  expect(store.updateAssigneeLastSeen).not.toHaveBeenCalled()
+  store.hasPendingMessages = true
+  marker.getBoundingClientRect = () => ({ height: 1, top: 398, bottom: 399 })
+  thread.dispatchEvent(new Event('scroll'))
+  await nextTick()
+  expect(store.updateAssigneeLastSeen).not.toHaveBeenCalled()
+  store.hasPendingMessages = false
+  await nextTick()
+  expect(store.updateAssigneeLastSeen).toHaveBeenCalledExactlyOnceWith('conversation', 'msg-80')
+})

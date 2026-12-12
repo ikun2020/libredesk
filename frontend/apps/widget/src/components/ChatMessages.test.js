@@ -9,6 +9,41 @@ import { useHelpStore } from '@widget/store/help.js'
 import { useWidgetStore } from '@widget/store/widget.js'
 import ChatMessages from './ChatMessages.vue'
 
+it('shares a single clock across long histories, live arrivals and rerenders', async () => {
+  vi.useFakeTimers()
+  const interval = vi.spyOn(window, 'setInterval')
+  const pinia = createPinia()
+  const chat = useChatStore(pinia)
+  useWidgetStore(pinia).updateConfig({ notice_banner: { enabled: false } })
+  chat.setCurrentConversation({ uuid: 'conversation' })
+  const created = new Date(Date.now() - 2000).toISOString()
+  const message = id => ({
+    id, uuid: 'msg-' + id, author: { id, type: 'agent' }, created_at: created,
+    content: 'Message ' + id, content_type: 'text'
+  })
+  chat.replaceMessages(Array.from({ length: 80 }, (_, index) => message(index + 1)))
+  const app = createApp(ChatMessages)
+  app.use(pinia)
+  app.use(createI18n({ legacy: false, locale: 'en', missingWarn: false }))
+  const host = document.createElement('div')
+  app.mount(host)
+  try {
+    const first = host.querySelector('[data-message-uuid="msg-1"]')
+    expect(first.textContent).toContain('widget.justNow')
+    chat.addMessageToConversation('conversation', message(81))
+    await nextTick()
+    expect(host.querySelectorAll('[data-message-uuid]')).toHaveLength(81)
+    expect(host.querySelector('[data-message-uuid="msg-1"]')).toBe(first)
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(first.textContent).toContain('1m')
+    expect(interval.mock.calls.filter(([, delay]) => delay === 60000)).toHaveLength(1)
+  } finally {
+    app.unmount()
+    interval.mockRestore()
+    vi.useRealTimers()
+  }
+})
+
 it('opens help articles inside the widget even if the parent App intercepts anchors in capture', async () => {
   const pinia = createPinia()
   const chat = useChatStore(pinia)

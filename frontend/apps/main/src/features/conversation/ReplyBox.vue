@@ -343,7 +343,7 @@ const {
   htmlContent,
   textContent,
   isLoading: isDraftLoading,
-  clearDraft,
+  beginDraftSend,
   loadedAttachments,
   loadedMacroActions,
   loadedMacroID
@@ -362,7 +362,9 @@ const isMinimized = computed({
     else desktopMinimized.value = value
   }
 })
-const isSending = ref(false)
+const pendingSends = ref(new Set())
+const currentDraftKey = computed(() => [userStore.userID, currentConversationUUID.value, messageType.value].join(':'))
+const isSending = computed(() => pendingSends.value.has(currentDraftKey.value))
 const isGenerating = ref(false)
 const to = ref('')
 const cc = ref('')
@@ -556,7 +558,17 @@ const expandComposer = () => {
 
 const attachmentCount = computed(() => mediaFiles.value.length + uploadingFiles.value.length)
 
-const processSend = async (
+const processSend = async (...args) => {
+  if (isSending.value || isDraftLoading.value) return
+  const key = currentDraftKey.value
+  try {
+    await submitReply(...args)
+  } finally {
+    pendingSends.value.delete(key)
+  }
+}
+
+const submitReply = async (
   skipContactEmailCheck = false,
   skipMissingTagsCheck = false,
   statusToSet = null
@@ -568,8 +580,7 @@ const processSend = async (
   if (hasPendingInlineUpload(html)) return
   const hasContent = hasTextContent.value || hasInlineImage(html) || mediaFiles.value.length > 0
   const convUUID = conversationStore.current.uuid
-  // The agent can open another conversation while the send is in flight, and the editor then holds that conversation's draft.
-  const isConversationStillOpen = () => conversationStore.current?.uuid === convUUID
+  const account = userStore.userID
   const macroID = conversationStore.getMacro(MACRO_CONTEXT.REPLY)?.id
   const macroActions = conversationStore.getMacro(MACRO_CONTEXT.REPLY)?.actions || []
   const isPrivate = messageType.value === 'private_note'
@@ -626,7 +637,9 @@ const processSend = async (
       }
     }
   }
-  let tempUUIDs = []
+  const finishDraftSend = beginDraftSend(convUUID, messageType.value)
+  if (!finishDraftSend) return
+  pendingSends.value.add(currentDraftKey.value)
 
   // Add pending message to cache for instant display.
   if (hasContent) {
@@ -673,7 +686,7 @@ const processSend = async (
         ? buildWhatsAppReplyParts(outgoingContent, mediaFiles.value)
         : [{ content: outgoingContent, attachments: mediaFiles.value }]
 
-    tempUUIDs = parts.map((part, i) =>
+    const tempUUIDs = parts.map((part, i) =>
       conversationStore.addPendingMessage(
         convUUID,
         part.content,
@@ -685,38 +698,36 @@ const processSend = async (
       )
     )
 
-    // Clear editor immediately.
-    htmlContent.value = ''
-
-    isSending.value = true
+    const sentMentions = isPrivate ? [...mentions.value] : []
+    const sentFrom = isPrivate ? '' : sendFrom.value
     for (const [i, part] of parts.entries()) {
+      if (account !== userStore.userID) return
       try {
         const response = await api.sendMessage(convUUID, {
           sender_type: UserTypeAgent,
           private: isPrivate,
           message: part.content,
           attachments: part.attachments.map((file) => file.id),
-          mentions: isPrivate ? mentions.value : [],
+          mentions: sentMentions,
           cc: parsedCC,
           bcc: parsedBCC,
           to: parsedTo,
           echo_id: isPrivate ? '' : tempUUIDs[i],
-          send_from: isPrivate ? '' : sendFrom.value
+          send_from: sentFrom
         })
 
+        if (account !== userStore.userID) return
         if (response?.data?.data?.uuid) {
           conversationStore.replacePendingMessage(convUUID, tempUUIDs[i], response.data.data)
         }
       } catch (error) {
+        if (account !== userStore.userID) return
         hasMessageSendingErrored = true
         // Drop the bubbles for everything still unsent. Parts already accepted stay in the timeline.
         tempUUIDs.slice(i).forEach((uuid) => conversationStore.removePendingMessage(convUUID, uuid))
         // Already-accepted attachments must not be resent on retry.
         const sentIDs = new Set(parts.slice(0, i).flatMap((p) => p.attachments.map((f) => f.id)))
-        if (isConversationStillOpen()) {
-          if (sentIDs.size) setMediaFiles(mediaFiles.value.filter((f) => !sentIDs.has(f.id)))
-          if (i === 0) htmlContent.value = savedContent
-        }
+        if (i > 0) finishDraftSend(sentIDs)
         emitter.emit(EMITTER_EVENTS.SHOW_TOAST, {
           variant: 'destructive',
           description: handleHTTPError(error).message
@@ -731,6 +742,7 @@ const processSend = async (
   }
 
   // Apply macro actions if any.
+  if (account !== userStore.userID) return
   if (!hasMessageSendingErrored) {
     if (macroID > 0) {
       try {
@@ -745,9 +757,8 @@ const processSend = async (
   }
 
   // Clear state on success.
-  if (!hasMessageSendingErrored) {
-    clearDraft(convUUID, isPrivate ? 'private_note' : 'reply')
-    if (isConversationStillOpen()) {
+  if (!hasMessageSendingErrored && account === userStore.userID) {
+    if (finishDraftSend()) {
       conversationStore.resetMacro(MACRO_CONTEXT.REPLY)
       clearMediaFiles()
       emailErrors.value = []
@@ -755,7 +766,6 @@ const processSend = async (
     }
     if (statusToSet) conversationStore.updateStatus(convUUID, statusToSet)
   }
-  isSending.value = false
 }
 
 const processSendAndSetStatus = (status) => processSend(false, false, status)

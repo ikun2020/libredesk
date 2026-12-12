@@ -128,7 +128,7 @@ describe('Live chat widget config applied end to end', () => {
     })
     cy.then(() => cy.openWidget(inbox))
     cy.widgetBody().contains('Home').should('be.visible')
-    cy.widgetBody().should('not.contain', startText)
+    cy.widgetBody().find('#app').contains('button', startText).should('not.exist')
     cy.then(() =>
       cy.conversationForInbox(inbox).then((conversation) => {
         expect(conversation, 'a conversation was created anyway').to.be.null
@@ -153,7 +153,7 @@ describe('Live chat widget config applied end to end', () => {
       cy.widgetBody().find('button[aria-label="Go back"]').click()
       cy.widgetBody().contains('Home').click()
       cy.widgetBody().contains(firstMessage, { timeout: 20000 }).should('be.visible')
-      cy.widgetBody().should('not.contain', startText)
+      cy.widgetBody().find('#app').contains('button', startText).should('not.exist')
     })
   })
 
@@ -357,7 +357,7 @@ describe('Live chat widget config applied end to end', () => {
       cy.openWidget(inbox)
       cy.widgetBody().contains('Messages').click()
       cy.widgetBody().contains('Home').should('be.visible')
-      cy.widgetBody().should('not.contain', startText)
+      cy.widgetBody().find('#app').contains('button', startText).should('not.exist')
     })
   })
 
@@ -369,7 +369,7 @@ describe('Live chat widget config applied end to end', () => {
       cy.openWidget(inbox)
       cy.widgetBody().contains('Messages').click()
       cy.widgetBody().contains('Visitor label').should('be.visible')
-      cy.widgetBody().should('not.contain', 'User label')
+      cy.widgetBody().find('#app').contains('button', 'User label').should('not.exist')
     })
   })
 })

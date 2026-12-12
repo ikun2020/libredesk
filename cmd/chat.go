@@ -594,6 +594,13 @@ func handleChatGetConversation(r *fastglue.Request) error {
 	if err != nil {
 		return sendErrorEnvelope(r, err)
 	}
+	if fromID := r.RequestCtx.QueryArgs().GetUintOrZero("sync_from_id"); fromID > 0 {
+		resp.MessageChanges, err = app.conversation.PublicMessageChanges(conversation.UUID, fromID, true)
+		if err != nil {
+			return sendErrorEnvelope(r, err)
+		}
+	}
+	r.RequestCtx.Response.Header.Set("Cache-Control", "private, no-store")
 
 	return r.SendEnvelope(resp)
 }

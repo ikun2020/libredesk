@@ -78,6 +78,18 @@ async function rememberLocale () {
   vi.clearAllMocks()
 }
 
+it('requests only fresh settings while the matching public language pack is valid', async () => {
+  await rememberLocale()
+  const before = localStorage.getItem('libredesk:startup-locale')
+  window.history.replaceState({}, '', '/inboxes/assigned')
+  initI18n.mockReturnValue({ global: { setLocaleMessage: vi.fn(), locale: { value: 'zh-CN' } } })
+  await import('./main.js')
+  await vi.waitFor(() => expect(settings.setPublicConfig).toHaveBeenCalledOnce())
+  expect(api.getConfig).toHaveBeenCalledWith({ include_language: false })
+  expect(api.getLanguage).not.toHaveBeenCalled()
+  expect(localStorage.getItem('libredesk:startup-locale')).toBe(before)
+})
+
 it('mounts the inbox with only the previous public language pack while fresh config is pending', async () => {
   await rememberLocale()
   window.history.replaceState({}, '', '/inboxes/assigned')

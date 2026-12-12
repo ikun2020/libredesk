@@ -7,6 +7,8 @@ const focus = vi.fn()
 const { sendMessage } = vi.hoisted(() => ({ sendMessage: vi.fn().mockResolvedValue({}) }))
 const draftHtml = ref('')
 const draftText = ref('')
+const finishDraftSend = vi.fn()
+const beginDraftSend = vi.fn(() => finishDraftSend)
 const listeners = new Map()
 const route = reactive({ params: { uuid: 'conversation-1' } })
 const conversationStore = reactive({
@@ -15,8 +17,10 @@ const conversationStore = reactive({
   conversationMessages: [],
   draftsReady: Promise.resolve(),
   resolveDraftType: () => 'reply',
+  setSelectedDraftType: vi.fn(),
   getMacro: () => ({}),
   addPendingMessage: vi.fn(),
+  removePendingMessage: vi.fn(),
   resetMacro: vi.fn()
 })
 
@@ -32,12 +36,13 @@ vi.mock('@main/stores/notification', () => ({
 vi.mock('@main/composables/useEmitter', () => ({
   useEmitter: () => ({
     on: (event, handler) => listeners.set(event, handler),
-    off: (event) => listeners.delete(event)
+    off: (event) => listeners.delete(event),
+    emit: vi.fn()
   })
 }))
 vi.mock('@main/composables/useDraftManager', () => ({
   useDraftManager: () => ({
-    htmlContent: draftHtml, textContent: draftText, isLoading: ref(false), clearDraft: vi.fn(),
+    htmlContent: draftHtml, textContent: draftText, isLoading: ref(false), beginDraftSend,
     loadedAttachments: ref([]), loadedMacroActions: ref([]), loadedMacroID: ref(0)
   })
 }))
@@ -48,9 +53,12 @@ vi.mock('./ReplyBoxContent.vue', async () => ({
   linkifyAgentReply: (await import('./linkifyAgentReply')).linkifyAgentReply,
   default: {
     emits: ['send'],
-    setup(_, { expose, emit }) {
+    props: ['isSending'],
+    setup(props, { expose, emit }) {
       expose({ focus })
-      return () => h('button', { 'data-testid': 'reply-content', onClick: () => emit('send') })
+      return () => h('button', {
+        'data-testid': 'reply-content', 'data-sending': props.isSending, onClick: () => emit('send')
+      })
     }
   }
 }))
@@ -73,6 +81,10 @@ const composer = () => host.querySelector('[data-testid="reply-content"]')
 beforeEach(async () => {
   focus.mockClear()
   sendMessage.mockClear()
+  beginDraftSend.mockClear()
+  finishDraftSend.mockReset()
+  conversationStore.current.uuid = 'conversation-1'
+  route.params.uuid = 'conversation-1'
   draftHtml.value = ''
   draftText.value = ''
   localStorage.removeItem('replyBoxMinimized')
@@ -116,6 +128,50 @@ afterEach(() => {
   app?.unmount()
   host?.remove()
   vi.unstubAllGlobals()
+})
+
+describe('pending replies', () => {
+  const sendSlowReply = async () => {
+    let succeed, fail
+    sendMessage.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      succeed = resolve
+      fail = reject
+    }))
+    await listeners.get(EMITTER_EVENTS.REPLY_BOX_FOCUS)()
+    draftHtml.value = '<p>Sending</p>'
+    draftText.value = 'Sending'
+    await nextTick()
+    composer().click()
+    await nextTick()
+    expect(composer().dataset.sending).toBe('true')
+    expect(beginDraftSend).toHaveBeenCalledExactlyOnceWith('conversation-1', 'reply')
+    return { succeed, fail }
+  }
+
+  it('preserves the draft and unlocks the editor if delivery fails', async () => {
+    const { fail } = await sendSlowReply()
+    expect(draftHtml.value).toBe('<p>Sending</p>')
+    composer().click()
+    expect(sendMessage).toHaveBeenCalledOnce()
+    fail(new Error('offline'))
+    await vi.waitFor(() => expect(composer().dataset.sending).toBe('false'))
+    expect(finishDraftSend).not.toHaveBeenCalled()
+    expect(draftHtml.value).toBe('<p>Sending</p>')
+  })
+
+  it.each(['private note', 'other conversation'])('leaves the %s editable during a slow reply', async other => {
+    const { succeed } = await sendSlowReply()
+    if (other === 'private note') listeners.get(EMITTER_EVENTS.REPLY_BOX_SET_TYPE)('private_note')
+    else conversationStore.current.uuid = route.params.uuid = 'conversation-2'
+    await nextTick()
+    expect(composer().dataset.sending).toBe('false')
+    draftHtml.value = '<p>Next draft</p>'
+    conversationStore.resetMacro.mockClear()
+    succeed({})
+    await vi.waitFor(() => expect(finishDraftSend).toHaveBeenCalledOnce())
+    expect(conversationStore.resetMacro).not.toHaveBeenCalled()
+    expect(draftHtml.value).toBe('<p>Next draft</p>')
+  })
 })
 
 describe('deferred reply composer', () => {

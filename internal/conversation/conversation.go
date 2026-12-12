@@ -122,6 +122,7 @@ type Manager struct {
 	whatsappTemplate           WhatsAppTemplateStore
 	incomingMessageQueue       chan models.IncomingMessage
 	outgoingMessageQueue       chan models.Message
+	outgoingWake               chan struct{}
 	outgoingProcessingMessages sync.Map
 	closed                     bool
 	closedMu                   sync.RWMutex
@@ -170,8 +171,9 @@ type WidgetMessagePage struct {
 type WidgetConversationResponse struct {
 	Conversation models.ChatConversation `json:"conversation"`
 	WidgetMessagePage
-	BusinessHoursID       *int `json:"business_hours_id,omitempty"`
-	WorkingHoursUTCOffset *int `json:"working_hours_utc_offset,omitempty"`
+	MessageChanges        *[]MessageChange `json:"message_changes,omitempty"`
+	BusinessHoursID       *int             `json:"business_hours_id,omitempty"`
+	WorkingHoursUTCOffset *int             `json:"working_hours_utc_offset,omitempty"`
 }
 
 type slaStore interface {
@@ -332,6 +334,7 @@ func New(
 		lo:                         opts.Lo,
 		incomingMessageQueue:       make(chan models.IncomingMessage, opts.IncomingMessageQueueSize),
 		outgoingMessageQueue:       make(chan models.Message, opts.OutgoingMessageQueueSize),
+		outgoingWake:               make(chan struct{}, 1),
 		outgoingProcessingMessages: sync.Map{},
 		continuityConfig:           continuityConfig,
 		subjectRefFormat:           subjectRefFormat,
@@ -384,6 +387,7 @@ type queries struct {
 	UpdateConversationPriority          *sqlx.Stmt `query:"update-conversation-priority"`
 	UpdateConversationStatus            *sqlx.Stmt `query:"update-conversation-status"`
 	LockAIConversationForResolve        *sqlx.Stmt `query:"lock-ai-conversation-for-resolve"`
+	LockAIConversationForReply          *sqlx.Stmt `query:"lock-ai-conversation-for-reply"`
 	UpdateConversationLastMessage       *sqlx.Stmt `query:"update-conversation-last-message"`
 	InsertConversationParticipant       *sqlx.Stmt `query:"insert-conversation-participant"`
 	InsertConversation                  *sqlx.Stmt `query:"insert-conversation"`
@@ -410,6 +414,7 @@ type queries struct {
 	GetContactUnreadPreviewMessages    *sqlx.Stmt `query:"get-contact-unread-preview-messages"`
 	DismissContactReplyPreview         *sqlx.Stmt `query:"dismiss-contact-reply-preview"`
 	GetOutgoingPendingMessages         *sqlx.Stmt `query:"get-outgoing-pending-messages"`
+	ClaimOutgoingMessage               *sqlx.Stmt `query:"claim-outgoing-message"`
 	GetMessageSourceIDs                *sqlx.Stmt `query:"get-message-source-ids"`
 	GetPreviousMessages                *sqlx.Stmt `query:"get-previous-messages"`
 	GetEmailSenderMessage              *sqlx.Stmt `query:"get-email-sender-message"`
@@ -700,14 +705,14 @@ func (c *Manager) SignAvatarURL(avatarURL *null.String) {
 	}
 }
 
-// GetConversationsCreatedAfter retrieves a batch of conversation refs created after the given time, keyset-paged by id.
-func (c *Manager) GetConversationsCreatedAfter(after time.Time, afterID, limit int) ([]models.ConversationRef, error) {
-	var refs = make([]models.ConversationRef, 0, limit)
-	if err := c.q.GetConversationsCreatedAfter.Select(&refs, after, afterID, limit); err != nil {
-		c.lo.Error("error fetching conversation refs", "error", err)
-		return refs, err
+// GetConversationsCreatedAfter loads only time-trigger filter fields, keyset-paged by ID.
+func (c *Manager) GetConversationsCreatedAfter(after time.Time, afterID, limit int) ([]models.Conversation, error) {
+	batch := make([]models.Conversation, 0, limit)
+	if err := c.q.GetConversationsCreatedAfter.Select(&batch, after, afterID, limit); err != nil {
+		c.lo.Error("error fetching time trigger candidates", "error", err)
+		return nil, err
 	}
-	return refs, nil
+	return batch, nil
 }
 
 // UpdateUserLastSeen moves the user's last seen timestamp forward to the given message, or to now when messageUUID is empty.
@@ -2309,11 +2314,12 @@ func (c *Manager) makeConversationsListQuery(viewingUserID, userID int, teamIDs 
 	baseQuery = fmt.Sprintf(baseQuery, whereClause)
 
 	return dbutil.BuildPaginatedQuery(baseQuery, qArgs, dbutil.PaginationOptions{
-		Order:    order,
-		OrderBy:  orderBy,
-		Page:     page,
-		PageSize: pageSize,
-		Location: c.FilterLocation(),
+		Order:                   order,
+		OrderBy:                 orderBy,
+		StableConversationOrder: true,
+		Page:                    page,
+		PageSize:                pageSize,
+		Location:                c.FilterLocation(),
 	}, filtersJSON, ListFilterAllowedFields, ListFilterRenderers)
 }
 
@@ -2429,32 +2435,13 @@ func (m *Manager) BuildWidgetConversationResponse(conversation models.Conversati
 
 // GetWidgetMessagePage fetches the latest public messages, or the page strictly before a message in the same conversation.
 func (m *Manager) GetWidgetMessagePage(conversationUUID string, beforeID int) (WidgetMessagePage, error) {
-	const beforeMessage = `AND (m.created_at, m.id) < (
-		SELECT cursor_msg.created_at, cursor_msg.id FROM conversation_messages cursor_msg
-		WHERE cursor_msg.id = $7
-		AND cursor_msg.conversation_id = (SELECT id FROM conversations WHERE uuid = $1 LIMIT 1)
-		AND cursor_msg.private = $2
-		AND cursor_msg.type::text = ANY($3)
-		AND NOT COALESCE((cursor_msg.meta->>'continuity_email')::boolean, false)
-	)`
-	args := []any{conversationUUID, false, pq.StringArray{models.MessageIncoming, models.MessageOutgoing}, false, false, widgetMessagesPageSize + 1}
-	cursorCondition := ""
-	if beforeID > 0 {
-		// Keep a recalled message usable as a cursor if it was the last one the client saw.
-		cursorCondition = beforeMessage
-		args = append(args, beforeID)
+	private := false
+	messages, more, err := m.MessageWindow(conversationUUID, beforeID, widgetMessagesPageSize, &private, []string{models.MessageIncoming, models.MessageOutgoing}, false)
+	if err != nil {
+		return WidgetMessagePage{}, err
 	}
-	query := fmt.Sprintf(m.q.GetMessages, "0", cursorCondition, "LIMIT $6")
-	var messages []models.Message
-	if err := m.db.Select(&messages, query, args...); err != nil {
-		m.lo.Error("error fetching widget conversation messages", "conversation_uuid", conversationUUID, "error", err)
-		return WidgetMessagePage{}, envelope.NewError(envelope.GeneralError, m.i18n.T("globals.messages.somethingWentWrong"), nil)
-	}
-
-	var page WidgetMessagePage
-	if len(messages) > widgetMessagesPageSize {
-		messages = messages[:widgetMessagesPageSize]
-		page.HasMoreMessages = true
+	page := WidgetMessagePage{HasMoreMessages: more}
+	if more {
 		page.NextBeforeID = messages[len(messages)-1].ID
 	}
 	m.ProcessCSATStatus(messages)

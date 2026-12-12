@@ -19,7 +19,8 @@ describe('Templates Form Schema', () => {
     })
 
     test('name missing', () => {
-        const { name, ...form } = validForm
+        const form = { ...validForm }
+        delete form.name
         expect(() => schema.parse(form)).toThrow()
     })
 
@@ -28,7 +29,8 @@ describe('Templates Form Schema', () => {
     })
 
     test('body missing', () => {
-        const { body, ...form } = validForm
+        const form = { ...validForm }
+        delete form.body
         expect(() => schema.parse(form)).toThrow()
     })
 
@@ -37,7 +39,8 @@ describe('Templates Form Schema', () => {
     })
 
     test('subject required for non outgoing email templates', () => {
-        const { subject, ...form } = validForm
+        const form = { ...validForm }
+        delete form.subject
         expect(() => schema.parse(form)).toThrow()
     })
 
@@ -74,7 +77,7 @@ describe('built-in template defaults', () => {
     const repositoryURL = new URL('../../../../../../../', import.meta.url)
     const readBodies = source => new Map(
         [...source.matchAll(/(?:VALUES\s*\(|SELECT)\s*'email_notification'::template_type,\s*'((?:''|[^'])*)'\s*,\s*false,\s*'([^']+)'/g)]
-            .map(([, body, name]) => [name, body.replaceAll("''", "'").trim()])
+            .map(([, body, name]) => [name, body.replaceAll("\r\n", "\n").replaceAll("''", "'").trim()])
     )
     const schemaBodies = readBodies(readFileSync(new URL('schema.sql', repositoryURL), 'utf8'))
     const upgradeBodies = readBodies(readFileSync(new URL('internal/migrations/v2.9.0-rc.8.go', repositoryURL), 'utf8'))
