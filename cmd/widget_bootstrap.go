@@ -24,12 +24,14 @@ conversation.imagePreviewError conversation.imagePreviewLoading conversation.ima
 conversation.imagePreviewUnavailable conversation.messageEdited conversation.showQuotedText
 conversation.viewOriginalImage
 
+copilot.copyFailed
+
 globals.messages.addEmoji globals.messages.additionalFeedback globals.messages.articleCount
 globals.messages.attachFile globals.messages.backOnDayAt globals.messages.backTodayAt
 globals.messages.backTomorrowAt globals.messages.cancel globals.messages.clearSearch
 globals.messages.close globals.messages.closeChat globals.messages.connected
 globals.messages.connecting globals.messages.connectionFailedRefresh globals.messages.continueConversation
-globals.messages.currentlyOffline globals.messages.goBack globals.messages.helpLoadError
+globals.messages.copied globals.messages.currentlyOffline globals.messages.goBack globals.messages.helpLoadError
 globals.messages.maxLength globals.messages.moveDown globals.messages.moveUp
 globals.messages.noInternetConnection globals.messages.noMessagesYet globals.messages.noResultsFor
 globals.messages.noResultsFound globals.messages.notFound globals.messages.openChat
@@ -40,7 +42,7 @@ globals.messages.submitting globals.messages.thankYouFeedback globals.messages.u
 globals.messages.wellBeBack
 
 globals.terms.active globals.terms.attachment globals.terms.audio globals.terms.away
-globals.terms.collapse globals.terms.dismiss globals.terms.error globals.terms.excellent
+globals.terms.collapse globals.terms.copy globals.terms.dismiss globals.terms.error globals.terms.excellent
 globals.terms.expand globals.terms.fair globals.terms.file globals.terms.good globals.terms.great
 globals.terms.help globals.terms.helpCenterArticle globals.terms.home globals.terms.image
 globals.terms.loading globals.terms.loadMore globals.terms.message globals.terms.more
@@ -54,8 +56,9 @@ http.noResponse http.offline http.requestFailed http.setupFailed http.timeout
 imageLightbox.next imageLightbox.previous imageLightbox.resetZoom imageLightbox.rotateLeft
 imageLightbox.rotateRight imageLightbox.zoomIn imageLightbox.zoomOut
 validation.invalid validation.invalidEmail validation.invalidPhone validation.invalidUrl
-widget.automaticReply widget.conversationClosed widget.dismissPreviews widget.justNow
-widget.prechatForm.continueToHuman widget.prechatForm.startChat widget.searchArticles
+widget.adjustSelection widget.automaticReply widget.conversationClosed widget.copyEntireReply
+widget.copySelection widget.dismissPreviews widget.justNow
+widget.prechatForm.continueToHuman widget.prechatForm.startChat widget.searchArticles widget.selectText
 `)
 
 var widgetLanguageCache sync.Map

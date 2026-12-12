@@ -215,7 +215,7 @@ it('updates a displayed HTML reply in place when it is edited', async () => {
   app.use(createI18n({
     legacy: false,
     locale: 'en',
-    messages: { en: { conversation: { messageEdited: 'Edited' } } }
+    messages: { en: { conversation: { messageEdited: 'Edited' }, globals: { terms: { copy: 'Copy' } } } }
   }))
   app.mount(host)
   try {
@@ -236,6 +236,7 @@ it('updates a displayed HTML reply in place when it is edited', async () => {
 
     expect(message()).toBe(bubble)
     expect(bubble.querySelector('p').textContent).toBe('Corrected reply')
+    expect(bubble.querySelector('[data-reply-text]').textContent).toBe('Corrected reply')
     expect(bubble.textContent).toContain('Edited')
   } finally {
     app.unmount()

@@ -40,7 +40,7 @@
           class="flex flex-col"
         >
           <div
-            v-for="{ message, groupWithPrev, groupWithNext, sizeKey } in messageRows"
+            v-for="{ message, groupWithPrev, groupWithNext, canCopy, sizeKey } in messageRows"
             :key="message.uuid"
             v-message-row-size="sizeKey"
             :data-message-uuid="message.uuid"
@@ -61,7 +61,7 @@
             <div
               v-else
               :class="[
-                'max-w-[85%] px-4 py-3 rounded-2xl text-sm leading-5 break-words transition-colors duration-200',
+                'relative group/reply max-w-[85%] px-4 py-3 rounded-2xl text-sm leading-5 break-words transition-colors duration-200',
                 message.author.type === 'contact' || message.author.type === 'visitor'
                   ? [
                       'text-primary-foreground',
@@ -78,21 +78,34 @@
                 }
               ]"
             >
-              <span v-if="message.content_type === 'text'" class="whitespace-pre-wrap">{{
-                message.content
-              }}</span>
-              <CitedMessageContent
-                v-else-if="message.meta?.ai_article_ids?.length"
-                :html="message.content"
-              />
-              <WidgetMessageHtml
-                v-else
-                :key="message.edited_at || message.uuid"
-                :html="message.content"
-                :attachments="message.attachments"
-                :help-center="message.author.type === 'agent' ? helpStore.data : null"
-                @open-help-article="(article, button) => emit('open-help-article', article, button)"
-              />
+              <div :data-reply-text="canCopy ? '' : undefined">
+                <span v-if="message.content_type === 'text'" class="whitespace-pre-wrap">{{
+                  message.content
+                }}</span>
+                <CitedMessageContent
+                  v-else-if="message.meta?.ai_article_ids?.length"
+                  :html="message.content"
+                />
+                <WidgetMessageHtml
+                  v-else
+                  :key="message.edited_at || message.uuid"
+                  :html="message.content"
+                  :attachments="message.attachments"
+                  :help-center="message.author.type === 'agent' ? helpStore.data : null"
+                  @open-help-article="(article, button) => emit('open-help-article', article, button)"
+                />
+              </div>
+              <button
+                v-if="canCopy"
+                type="button"
+                :aria-label="$t('globals.terms.copy')"
+                :title="$t('globals.terms.copy')"
+                class="absolute start-full top-1 flex size-8 items-center justify-center rounded-lg text-muted-foreground opacity-0 hover:bg-muted hover:text-foreground group-hover/reply:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:hidden"
+                @mousedown.prevent
+                @click="replyCopy?.copyMessage($event.currentTarget.previousElementSibling)"
+              >
+                <Copy class="size-4" aria-hidden="true" />
+              </button>
               <div
                 v-if="containsQuoteMarkers(message.content)"
                 @click="toggleQuote(message.uuid)"
@@ -189,6 +202,12 @@
       :unread-count="unreadMessages"
       @scroll-to-bottom="handleScrollToBottom"
     />
+    <ReplyCopy
+      v-if="widgetStore.isOpen"
+      :key="chatStore.currentConversation?.uuid"
+      ref="replyCopy"
+      :container="messagesContainer"
+    />
   </div>
 </template>
 
@@ -202,6 +221,8 @@ import { useUserStore } from '@widget/store/user.js'
 import { getRelativeTime } from '@shared-ui/utils/datetime.js'
 import { messageRowSizeKey, useMessageRowSize } from '@shared-ui/composables/useMessageRowSize.js'
 import { useI18n } from 'vue-i18n'
+import { Copy } from 'lucide-vue-next'
+import ReplyCopy from './ReplyCopy.vue'
 import WidgetMessageHtml from './WidgetMessageHtml.vue'
 import ScrollToBottomButton from '@shared-ui/components/ScrollToBottomButton'
 import ChatIntro from './ChatIntro.vue'
@@ -257,6 +278,7 @@ watch([() => chatStore.currentConversation?.uuid, () => userStore.userSessionTok
 onBeforeUnmount(imagePreviewCache.clear)
 const proactive = useProactiveStore()
 const messagesContainer = ref(null)
+const replyCopy = ref(null)
 const contentEl = ref(null)
 const vMessageRowSize = useMessageRowSize(contentEl)
 const unreadMessageUUIDs = ref(new Set())
@@ -309,13 +331,25 @@ const canGroup = (a, b) => {
   const bBucket = Math.floor(new Date(b.created_at).getTime() / GROUP_WINDOW_MS)
   return aBucket === bBucket
 }
+function canCopyReply(message) {
+  if (message.author.type !== 'agent' && message.author.type !== 'ai_assistant') return false
+  const text = message.content_type === 'text'
+    ? message.content
+    : message.text_content || message.content?.replace(/<[^>]+>/g, '')
+  return !!text?.trim()
+}
+
 const messageRows = computed(() => {
   const messages = chatStore.getCurrentConversationMessages
   let groupWithNext = false
   return messages.map((message, index) => {
     const groupWithPrev = groupWithNext
     groupWithNext = canGroup(message, messages[index + 1])
-    return { message, groupWithPrev, groupWithNext, sizeKey: messageRowSizeKey(message, index, messages.length) }
+    return {
+      message, groupWithPrev, groupWithNext,
+      canCopy: canCopyReply(message),
+      sizeKey: messageRowSizeKey(message, index, messages.length)
+    }
   })
 })
 const suggestedReplyMessageUUID = computed(() => {

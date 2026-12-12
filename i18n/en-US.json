@@ -1874,6 +1874,7 @@
   "webhook.sentSuccessfully": "Webhook sent successfully",
   "widget.addCampaign": "Add proactive message",
   "widget.addHelpHomeApp": "Add help articles",
+  "widget.adjustSelection": "Adjust the selection to copy part of this reply",
   "widget.automaticReply": "Automatic reply",
   "widget.backToCampaigns": "Back to proactive messages",
   "widget.brandBot": "Brand bot",
@@ -1902,6 +1903,8 @@
   "widget.campaignsHint": "Show a message on matching pages before the chat is opened. A conversation is created only when someone replies to it.",
   "widget.conversationClosed": "This conversation has been closed",
   "widget.conversationNotPermitted": "You cannot access this conversation. Sign in with the account that started it.",
+  "widget.copyEntireReply": "Copy all",
+  "widget.copySelection": "Copy selection",
   "widget.deletedCampaign": "Deleted message",
   "widget.dismissPreviews": "Dismiss all previews",
   "widget.featuredArticlesHint": "Choose up to 10 articles. Leave empty to show popular articles.",
@@ -1918,6 +1921,7 @@
   "widget.prechatForm.startChat": "Start chat",
   "widget.replyTeam": "Route replies to team",
   "widget.searchArticles": "Search for help",
+  "widget.selectText": "Select text",
   "widget.showHelpTab": "Show Help tab",
   "widget.urlPatternsHint": "One URL or path per line. Use * to match any characters. Empty includes match every page."
 }
