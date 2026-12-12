@@ -242,6 +242,94 @@ it('updates a displayed HTML reply in place when it is edited', async () => {
   }
 })
 
+it('follows keyboard resizes and replies only while the reader stays at the bottom', async () => {
+  const observers = []
+  vi.stubGlobal('ResizeObserver', class {
+    constructor (callback) {
+      this.callback = callback
+      this.targets = new Set()
+      observers.push(this)
+    }
+    observe (el) { this.targets.add(el) }
+    unobserve (el) { this.targets.delete(el) }
+    disconnect () { this.targets.clear() }
+  })
+  vi.useFakeTimers()
+  const pinia = createPinia()
+  const chat = useChatStore(pinia)
+  const widget = useWidgetStore(pinia)
+  const message = id => ({
+    uuid: 'msg-' + id, id, author: { id: 1, type: 'agent' },
+    content_type: 'text', content: 'Reply ' + id, created_at: '2026-11-17T10:00:00Z'
+  })
+  vi.spyOn(chat, 'updateCurrentConversationLastSeen').mockResolvedValue()
+  widget.updateConfig({ notice_banner: { enabled: false } })
+  widget.setOpen(true)
+  chat.setCurrentConversation({ uuid: 'conversation' })
+  chat.replaceMessages([message(1)])
+  const host = document.createElement('div')
+  const app = createApp(ChatMessages)
+  app.use(pinia)
+  app.use(createI18n({ legacy: false, locale: 'en', missingWarn: false }))
+  try {
+    app.mount(host)
+    const scroller = host.querySelector('.overflow-y-auto')
+    const content = scroller.firstElementChild
+    let top = 0
+    Object.defineProperties(scroller, {
+      clientHeight: { value: 600, writable: true },
+      scrollHeight: { get: () => 1260 + 40 * content.querySelectorAll('[data-message-uuid]').length },
+      scrollTop: {
+        get: () => top,
+        set: value => { top = Math.max(0, Math.min(value, scroller.scrollHeight - scroller.clientHeight)) }
+      }
+    })
+    const resize = async target => {
+      await nextTick()
+      const height = target === scroller ? scroller.clientHeight : scroller.scrollHeight
+      for (const observer of observers) {
+        if (observer.targets.has(target)) observer.callback([{ target, contentRect: { width: 380, height } }])
+      }
+    }
+    await resize(content)
+    expect(scroller.scrollTop).toBe(700)
+
+    // Opening the keyboard shrinks only the viewport, not the message content.
+    scroller.clientHeight = 350
+    await resize(scroller)
+    expect(scroller.scrollTop).toBe(950)
+
+    // Even a small upward scroll during the keyboard animation should interrupt following.
+    scroller.scrollTop -= 40
+    scroller.dispatchEvent(new Event('scroll'))
+    scroller.clientHeight = 310
+    await resize(scroller)
+    expect(scroller.scrollTop).toBe(910)
+    await vi.advanceTimersByTimeAsync(50)
+    chat.addMessageToConversation('conversation', message(2))
+    await resize(content)
+    expect(scroller.scrollTop).toBe(910)
+
+    scroller.clientHeight = 350
+    await resize(scroller)
+    expect(scroller.scrollTop).toBe(910)
+    scroller.scrollTop = scroller.scrollHeight
+    scroller.dispatchEvent(new Event('scroll'))
+    chat.addMessageToConversation('conversation', message(3))
+    await resize(content)
+    expect(scroller.scrollTop).toBe(1030)
+
+    scroller.clientHeight = 600
+    await resize(scroller)
+    expect(scroller.scrollTop).toBe(780)
+  } finally {
+    app.unmount()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  }
+})
+
 it('loads older messages when scrolled up and holds the visible row as an older image loads', async () => {
   const pinia = createPinia()
   const chat = useChatStore(pinia)

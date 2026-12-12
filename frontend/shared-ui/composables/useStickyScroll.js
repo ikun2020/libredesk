@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted } from 'vue'
 export function useStickyScroll (scrollEl, contentEl, options = {}) {
   const {
     tolerance = 100,
+    observeContainer = false,
     skipAutoScroll = () => false,
     onArriveBottom = () => { }
   } = options
@@ -33,9 +34,10 @@ export function useStickyScroll (scrollEl, contentEl, options = {}) {
   const handleScroll = () => {
     const el = scrollEl.value
     if (!el) return
+    // A user can scroll again before the frame following a layout adjustment.
+    if (isProgrammaticScroll && el.scrollTop === lastScrollTop) return
     const scrolledUp = el.scrollTop < lastScrollTop
     lastScrollTop = el.scrollTop
-    if (isProgrammaticScroll) return
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= tolerance
     if (atBottom) {
       hasUserScrolled.value = false
@@ -54,6 +56,8 @@ export function useStickyScroll (scrollEl, contentEl, options = {}) {
     if (contentEl.value && typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(onContentResize)
       resizeObserver.observe(contentEl.value)
+      // Opening the keyboard can resize only the viewport of a long thread.
+      if (observeContainer && scrollEl.value) resizeObserver.observe(scrollEl.value)
     }
   })
 

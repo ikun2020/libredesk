@@ -279,6 +279,8 @@ const { hasUserScrolled, scrollToBottom, scrollToOffset, handleScroll } = useSti
   messagesContainer,
   contentEl,
   {
+    observeContainer: true,
+    tolerance: 1, // Allow fractional scroll positions without following a reader back to the bottom.
     skipAutoScroll: () => loadingOlder.value,
     onArriveBottom: () => {
       unreadMessageUUIDs.value.clear()
@@ -380,6 +382,7 @@ const handleCSATSubmitted = ({ message_uuid, rating, feedback }) => {
 
 const handleScrollToBottom = () => {
   historyAnchor = null
+  unreadMessageUUIDs.value.clear()
   hasUserScrolled.value = false
   scrollToBottom()
 }
@@ -535,6 +538,7 @@ watch(
     }
 
     if (isOwnMessage) {
+      unreadMessageUUIDs.value.clear()
       hasUserScrolled.value = false
     } else if (hasUserScrolled.value) {
       unreadMessageUUIDs.value.add(newMessage.uuid)
