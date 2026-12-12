@@ -53,10 +53,11 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-function pointer(target, type, clientX = 5) {
-  const event = new MouseEvent(type, { bubbles: true, clientX, clientY: 6 })
-  Object.assign(event, { pointerType: 'touch', isPrimary: true })
+function pointer(target, type, clientX = 5, pointerType = 'touch', button = 0) {
+  const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY: 6, button })
+  Object.assign(event, { pointerType, isPrimary: true })
   target.dispatchEvent(event)
+  return event
 }
 
 async function hold(target) {
@@ -110,18 +111,43 @@ it('preserves ordinary taps, scrolling and links, and cancels pending gestures w
   expect(copyReplyText).not.toHaveBeenCalled()
 })
 
-it('copies a desktop selection only in its own message, and retains the text on failure', async () => {
-  const range = document.createRange()
-  range.selectNodeContents(agent.querySelector('strong'))
-  window.getSelection().addRange(range)
-  agent.nextElementSibling.click()
-  expect(copyReplyText).toHaveBeenCalledWith('LN7JvPGE')
+it('leaves desktop hover, drag selection and right-click native without copy buttons', async () => {
+  const code = agent.querySelector('strong')
+  pointer(code, 'pointerover', 5, 'mouse')
   await nextTick()
+  expect(host.querySelectorAll('[data-message-uuid] button')).toHaveLength(0)
+  expect(pointer(code, 'pointerdown', 5, 'mouse').defaultPrevented).toBe(false)
+  await vi.advanceTimersByTimeAsync(500)
+  expect(pointer(code, 'pointermove', 40, 'mouse').defaultPrevented).toBe(false)
+  const range = document.createRange()
+  range.selectNodeContents(code)
+  window.getSelection().addRange(range)
+  expect(pointer(code, 'pointerup', 40, 'mouse').defaultPrevented).toBe(false)
+  pointer(code, 'pointerdown', 40, 'mouse', 2)
+  expect(pointer(code, 'contextmenu', 40, 'mouse', 2).defaultPrevented).toBe(false)
+  pointer(code, 'pointerup', 40, 'mouse', 2)
+  expect(window.getSelection().toString()).toBe('LN7JvPGE')
+  expect(dialog.showModal).not.toHaveBeenCalled()
+  expect(copyReplyText).not.toHaveBeenCalled()
+})
+
+it('does not treat a pen as a touch long press', async () => {
+  pointer(ai, 'pointerdown', 5, 'pen')
+  await vi.advanceTimersByTimeAsync(500)
+  pointer(ai, 'pointerup', 5, 'pen')
+  expect(dialog.showModal).not.toHaveBeenCalled()
+})
+
+it('keeps the touch selection and shows an error when the clipboard is unavailable', async () => {
   copyReplyText.mockResolvedValueOnce(false)
-  ai.nextElementSibling.click()
+  await hold(agent.querySelector('strong'))
+  const field = dialog.querySelector('textarea')
+  const selected = dialog.querySelectorAll('button')[2]
+  selected.click()
   await vi.advanceTimersByTimeAsync(0)
-  expect(copyReplyText).toHaveBeenLastCalledWith('请复制激活码：XY8QQ567。')
+  expect(copyReplyText).toHaveBeenCalledExactlyOnceWith('LN7JvPGE')
   expect(dialog.open).toBe(true)
-  expect(dialog.querySelector('textarea').value).toBe('请复制激活码：XY8QQ567。')
   expect(dialog.querySelector('[role="alert"]')).toBeTruthy()
+  expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe('LN7JvPGE')
+  expect(selected.disabled).toBe(false)
 })

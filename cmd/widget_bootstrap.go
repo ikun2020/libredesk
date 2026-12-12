@@ -42,7 +42,7 @@ globals.messages.submitting globals.messages.thankYouFeedback globals.messages.u
 globals.messages.wellBeBack
 
 globals.terms.active globals.terms.attachment globals.terms.audio globals.terms.away
-globals.terms.collapse globals.terms.copy globals.terms.dismiss globals.terms.error globals.terms.excellent
+globals.terms.collapse globals.terms.dismiss globals.terms.error globals.terms.excellent
 globals.terms.expand globals.terms.fair globals.terms.file globals.terms.good globals.terms.great
 globals.terms.help globals.terms.helpCenterArticle globals.terms.home globals.terms.image
 globals.terms.loading globals.terms.loadMore globals.terms.message globals.terms.more

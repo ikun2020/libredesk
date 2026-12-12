@@ -215,7 +215,7 @@ it('updates a displayed HTML reply in place when it is edited', async () => {
   app.use(createI18n({
     legacy: false,
     locale: 'en',
-    messages: { en: { conversation: { messageEdited: 'Edited' }, globals: { terms: { copy: 'Copy' } } } }
+    messages: { en: { conversation: { messageEdited: 'Edited' } } }
   }))
   app.mount(host)
   try {

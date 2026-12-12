@@ -85,11 +85,11 @@ function updateSelection() {
   selected.value = el.value.slice(el.selectionStart, el.selectionEnd)
 }
 
-async function showSelection(value, start, end, error = false) {
+async function showSelection(value, start, end) {
   if (!value) return
   copied.value = false
   text.value = value
-  failed.value = error
+  failed.value = false
   await nextTick()
   if (!dialog.value) return
   dialog.value.showModal()
@@ -103,25 +103,16 @@ async function showSelection(value, start, end, error = false) {
 
 async function copy(value) {
   const success = await copyReplyText(value)
-  if (!dialog.value) return
+  if (!dialog.value?.open) return
   if (!success) {
-    if (dialog.value.open) failed.value = true
-    else showSelection(value, 0, value.length, true)
+    failed.value = true
     return
   }
-  if (dialog.value.open) dialog.value.close()
+  dialog.value.close()
   copied.value = true
   clearTimeout(toastTimer)
   toastTimer = setTimeout(() => { copied.value = false }, 1600)
 }
-
-function copyMessage(body) {
-  const selection = window.getSelection()
-  const partial = selection && body.contains(selection.anchorNode) && body.contains(selection.focusNode) &&
-    selection.toString()
-  copy(partial || (body.innerText ?? body.textContent).trim())
-}
-defineExpose({ copyMessage })
 
 function cancelPress() {
   if (press) clearTimeout(press.timer)
@@ -131,7 +122,7 @@ function cancelPress() {
 // One gesture handler for the list. Leave ordinary taps, links and scrolling native.
 useEventListener(list, 'pointerdown', event => {
   cancelPress()
-  if (event.pointerType === 'mouse' || !event.isPrimary || event.button !== 0) return
+  if (event.pointerType !== 'touch' || !event.isPrimary || event.button !== 0) return
   if (event.target.closest('a, button, [role="button"], img, input, textarea, video, audio')) return
   const body = event.target.closest('[data-reply-text]')
   if (!body) return
