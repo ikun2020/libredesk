@@ -134,13 +134,21 @@
         var select = document.getElementById('hc-embed-lang');
         if (select) select.addEventListener('change', function () { location.href = embedded(select.value); });
 
+        // Help centers use /hc/{slug}/ on the app domain and / on their own domain.
+        var prefix = (location.pathname.match(/^\/hc\/[^/]+\//) || ['/'])[0];
+        var isHelpPage = function (url) {
+            return url.origin === location.origin && url.pathname.startsWith(prefix) &&
+                /^[a-z0-9-]+(?:\/(?:articles\/[^/]+|collections\/[^/]+|search))?\/?$/i.test(url.pathname.slice(prefix.length));
+        };
+
         // Navigating to a page without embed=1 would show the full site inside the widget panel.
         var keepEmbedded = function () {
             document.querySelectorAll('a[href]:not([data-hc-embed-exit])').forEach(function (link) {
                 var href = link.getAttribute('href');
                 if (!href || href.charAt(0) === '#' || /^[a-z]+:/i.test(href) && !/^https?:/i.test(href)) return;
-                var url = new URL(link.href, location.href);
-                if (url.origin !== location.origin) {
+                var url;
+                try { url = new URL(link.href, location.href); } catch (_) { return; }
+                if (!isHelpPage(url)) {
                     link.target = '_blank';
                     link.rel = 'noopener noreferrer';
                     return;
@@ -152,16 +160,53 @@
         new MutationObserver(keepEmbedded).observe(document.body, { childList: true, subtree: true });
 
         // The parent sizes this iframe to the document height, so the widget panel owns scrolling.
-        document.addEventListener('click', function (event) {
-            var link = event.target.closest('a[href^="#"]');
-            if (!link) return;
-            var id = decodeURIComponent(link.getAttribute('href').slice(1));
+        var scrollToHeading = function (event, link) {
+            var id;
+            try { id = decodeURIComponent(link.getAttribute('href').slice(1)); } catch (_) { return; }
             var target = id && document.getElementById(id);
             if (!target) return;
             event.preventDefault();
             var top = target.getBoundingClientRect().top + window.scrollY;
             parent.postMessage({ source: 'libredesk-hc-embed', type: 'scroll', top: Math.max(top - 12, 0) }, '*');
             if (history.replaceState) history.replaceState(null, '', '#' + id);
+        };
+        document.addEventListener('click', function (event) {
+            var link = event.target.closest('a[href^="#"]');
+            if (link) scrollToHeading(event, link);
+        });
+
+        // The App intercepts anchors on document in every frame. In a nested
+        // article its handler targets the wrong parent. Let the widget relay
+        // external URLs only after it explicitly enables the native bridge.
+        window.addEventListener('message', function enableAppLinks(event) {
+            if (event.source !== parent || parent === window || !event.data ||
+                event.data.source !== 'libredesk-widget' || event.data.type !== 'app-links') return;
+            if (event.origin !== location.origin && event.origin !== new URL({{ .Data.HelpCenter.WidgetRootURL }}).origin) return;
+            window.removeEventListener('message', enableAppLinks);
+            var widgetOrigin = event.origin;
+            window.addEventListener('click', function (click) {
+                if (!click.isTrusted || click.defaultPrevented) return;
+                var link = click.target.closest('a[href]');
+                if (!link) return;
+                var href = link.getAttribute('href');
+                if (!href) return;
+                if (href.charAt(0) === '#') {
+                    click.stopPropagation();
+                    scrollToHeading(click, link);
+                    return;
+                }
+                var url;
+                try { url = new URL(link.href, location.href); } catch (_) { return; }
+                if (url.protocol !== 'https:' && url.protocol !== 'http:') return;
+                click.preventDefault();
+                click.stopPropagation();
+                if (url.username || url.password) return;
+                if (!link.hasAttribute('data-hc-embed-exit') && isHelpPage(url)) {
+                    location.href = embedded(url.href);
+                    return;
+                }
+                parent.postMessage({ source: 'libredesk-hc-embed', type: 'open-url', url: url.href }, widgetOrigin);
+            }, true);
         });
 
         var last = 0;

@@ -52,6 +52,7 @@ import { computed, defineAsyncComponent, inject, onBeforeUnmount, ref, watch } f
 import { File, Image as ImageIcon } from 'lucide-vue-next'
 import { formatBytes, getThumbFilepath } from '@shared-ui/utils/file'
 import { cacheablePreviewURL, imagePreviewCacheKey } from '@widget/utils/imagePreviewCache.js'
+import { widgetParent } from '@widget/utils/widgetParent.js'
 import MessageAttachmentThumbnail from './MessageAttachmentThumbnail.vue'
 
 const ImageLightbox = defineAsyncComponent(() => import('@shared-ui/components/ImageLightbox.vue'))
@@ -69,19 +70,8 @@ const lightboxOpen = ref(false)
 const previewCache = inject(imagePreviewCacheKey, null)
 
 const params = new URLSearchParams(window.location.search)
-const parentOrigin = getParentOrigin(params.get('parent_origin'))
-const nativeAppOrigin = params.get('opnana_image_preview') === '1' && parentOrigin.startsWith('https://') &&
-  params.get('image_viewer') !== '1' && ['lite', 'support-sync'].includes(params.get('integration')) &&
-  /^OP(?:WIN|AND|MAC)\/\d/.test(navigator.userAgent) ? parentOrigin : ''
-
-function getParentOrigin(origin) {
-  if (window.parent === window || !/^https?:\/\//.test(origin ?? '')) return ''
-  try {
-    return new URL(origin).origin === origin ? origin : ''
-  } catch {
-    return ''
-  }
-}
+const { parentOrigin, appOrigin } = widgetParent(params)
+const nativeAppOrigin = params.get('opnana_image_preview') === '1' ? appOrigin : ''
 
 function nativeImageURL(value) {
   if (typeof value !== 'string' || !value) return ''

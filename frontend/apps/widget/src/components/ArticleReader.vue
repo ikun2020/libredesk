@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { usePreferredReducedMotion } from '@vueuse/core'
 import { Spinner } from '@shared-ui/components/ui/spinner'
 import { useWidgetStore } from '@widget/store/widget.js'
+import { widgetParent } from '@widget/utils/widgetParent.js'
 
 const props = defineProps({
   article: { type: Object, required: true },
@@ -14,6 +15,7 @@ const height = ref('100%')
 const ready = ref(false)
 
 const widgetStore = useWidgetStore()
+const { appOrigin } = widgetParent()
 
 const src = computed(() => {
   const path = `${props.baseUrl}/${encodeURIComponent(props.article.locale)}/articles/${encodeURIComponent(props.article.slug)}?embed=1`
@@ -40,12 +42,30 @@ const scroller = () => {
   return element
 }
 
+function openExternal(value) {
+  if (!appOrigin || !ready.value || typeof value !== 'string' || value.length > 8192) return
+  let url
+  try {
+    url = new URL(value)
+  } catch {
+    return
+  }
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.href.length > 8192) return
+  window.parent.postMessage({ type: 'OPNANA_OPEN_URL', url: url.href }, appOrigin)
+}
+
 const onMessage = (event) => {
-  if (event.origin !== frameOrigin.value || event.data?.source !== 'libredesk-hc-embed') return
+  const article = frame.value?.contentWindow
+  if (!article || event.source !== article || event.origin !== frameOrigin.value ||
+      event.data?.source !== 'libredesk-hc-embed') return
   if (event.data.type === 'loaded') {
+    // Only the direct widget frame can ask the App to open a URL.
+    if (appOrigin) article.postMessage({ source: 'libredesk-widget', type: 'app-links' }, frameOrigin.value)
     ready.value = true
     height.value = '100%'
     scroller()?.scrollTo({ top: 0 })
+  } else if (event.data.type === 'open-url') {
+    openExternal(event.data.url)
   } else if (event.data.type === 'height' && Number.isFinite(event.data.height)) {
     height.value = `${event.data.height}px`
   } else if (event.data.type === 'scroll' && Number.isFinite(event.data.top)) {
