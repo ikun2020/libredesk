@@ -232,12 +232,16 @@ describe('Composer drafts', () => {
       created_at: new Date().toISOString(), updated_at: new Date().toISOString()
     } } })
     cy.intercept('GET', `**/api/v1/conversations/${uuid}/messages*`, { body: { data: { results: [], total: 0, page: 1, total_pages: 0 } } })
-    cy.intercept('GET', '**/api/v1/macros/search*', { body: { data: [{ id: 501, name: 'Draft test macro', actions: [], has_message_content: true }] } }).as('macros')
+    cy.intercept('GET', '**/api/v1/macros/search*', (req) => {
+      // QuickReplyMenu prefetches names from the same endpoint independently of Ctrl+M.
+      if (!req.query.names_only) req.alias = 'paletteMacros'
+      req.reply({ body: { data: [{ id: 501, name: 'Draft test macro', actions: [], has_message_content: true }] } })
+    })
     cy.intercept('GET', '**/api/v1/macros/501', { body: { data: { id: 501, message_content: '<p>Macro target text</p>' } } })
     visitDraft('email', emailDraft, `/inboxes/all/conversation/${uuid}`)
     const applyMacro = (view) => {
       cy.get('body').trigger('keydown', { key: 'm', code: 'KeyM', ctrlKey: true })
-      cy.wait('@macros').its('request.url').should('include', `view=${view}`)
+      cy.wait('@paletteMacros').its('request.query.view').should('eq', view)
       cy.contains('[role="option"]', 'Draft test macro').click()
     }
     expand()

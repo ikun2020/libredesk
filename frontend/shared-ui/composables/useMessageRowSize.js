@@ -16,18 +16,37 @@ export function useMessageRowSize (container) {
     !CSS.supports('contain-intrinsic-block-size', 'auto 1px')) return {}
 
   const rows = new Set()
+  const pending = new Map()
+  let frame = null
   let width = 0
+  let widthChanged = false
   const measure = (el) => {
+    pending.delete(el)
     el.style.removeProperty('content-visibility')
     el.style.removeProperty('contain-intrinsic-block-size')
     if (rows.has(el)) observer.observe(el)
     else observer.unobserve(el)
   }
+  // Changing containment during ResizeObserver delivery can trigger another
+  // layout in the same cycle. Batch both enabling and resetting it next frame.
+  const applySizes = () => {
+    frame = null
+    if (widthChanged) {
+      widthChanged = false
+      rows.forEach(measure)
+      return
+    }
+    for (const [target, height] of pending) {
+      target.style.setProperty('contain-intrinsic-block-size', `auto ${height}px`)
+      target.style.setProperty('content-visibility', 'auto')
+    }
+    pending.clear()
+  }
   const observer = new ResizeObserver(entries => {
     for (const { target, contentRect } of entries) {
       if (target === container.value) {
         if (contentRect.width > 0) {
-          if (width && width !== contentRect.width) rows.forEach(measure)
+          if (width && width !== contentRect.width) widthChanged = true
           width = contentRect.width
         }
         continue
@@ -36,12 +55,15 @@ export function useMessageRowSize (container) {
       // The browser remembers later visible sizes. Only watch the container
       // for changes such as rotation that can rewrap every offscreen message.
       observer.unobserve(target)
-      target.style.setProperty('contain-intrinsic-block-size', `auto ${contentRect.height}px`)
-      target.style.setProperty('content-visibility', 'auto')
+      pending.set(target, contentRect.height)
     }
+    if (frame === null && (widthChanged || pending.size)) frame = requestAnimationFrame(applySizes)
   })
   onMounted(() => observer.observe(container.value))
-  onUnmounted(() => observer.disconnect())
+  onUnmounted(() => {
+    observer.disconnect()
+    if (frame !== null) cancelAnimationFrame(frame)
+  })
 
   const update = (el, { value, oldValue }) => {
     if (value === oldValue || (!value && !oldValue)) return
@@ -53,6 +75,7 @@ export function useMessageRowSize (container) {
     mounted: update,
     updated: update,
     beforeUnmount (el) {
+      pending.delete(el)
       if (rows.delete(el)) observer.unobserve(el)
     }
   }
