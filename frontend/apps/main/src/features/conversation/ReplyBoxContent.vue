@@ -186,6 +186,7 @@
         :autoFocus="false"
         :disabled="isDraftLoading || isSending"
         :sendOnEnter="!isTouchPrimary"
+        :keepCaretVisibleOnResize="isTouchPrimary && !isFullscreen"
         :enableMentions="messageType === 'private_note'"
         :enableConversationReferences="messageType === 'private_note'"
         :enableInlineImages="conversationStore.current.inbox_channel === 'email'"
@@ -219,7 +220,7 @@
 
     <!-- Editor menu bar with send button -->
     <ReplyBoxMenuBar
-      class="mt-2 shrink-0"
+      class="reply-box-footer mt-2 shrink-0"
       :inert="isSending || undefined"
       :isFullscreen="isFullscreen"
       :isWhatsApp="isWhatsAppReply"
@@ -661,18 +662,31 @@ defineExpose({ focus, hasEditorFocus })
 
 @media (pointer: coarse) {
   .reply-box-content-inline {
-    /* Leave room for the conversation header and recent messages above the composer. */
-    max-height: min(20rem, calc(var(--visual-viewport-height, 100dvh) - 11rem));
+    /* Reserve space for the conversation header, recent messages and both toolbars.
+       Cap only the scrollable body so the toolbars cannot squeeze it to zero. */
+    --reply-room: calc(var(--visual-viewport-height, 100dvh) - 18rem);
+    --reply-body-limit: clamp(3rem, var(--reply-room), 13rem);
+    --reply-gap: clamp(0.125rem, var(--reply-room), 0.5rem);
   }
 
   .reply-box-content-inline .reply-box-header {
-    margin-bottom: 0.5rem;
+    margin-bottom: var(--reply-gap);
+  }
+
+  .reply-box-content-inline .reply-box-footer {
+    margin-top: var(--reply-gap);
+    min-height: clamp(2.75rem, var(--reply-room), 3.5rem);
+  }
+
+  .reply-box-content-inline .reply-box-body {
+    min-height: 3rem;
+    max-height: var(--reply-body-limit);
   }
 
   .reply-box-content-inline .reply-box-editor {
     flex-shrink: 0;
     min-height: 3rem;
-    max-height: clamp(3rem, calc(var(--visual-viewport-height, 100dvh) * 0.25), 8rem);
+    max-height: min(var(--reply-body-limit), calc(var(--visual-viewport-height, 100dvh) * 0.25), 8rem);
   }
 
   .reply-box-content-inline :deep(.tiptap.ProseMirror) {

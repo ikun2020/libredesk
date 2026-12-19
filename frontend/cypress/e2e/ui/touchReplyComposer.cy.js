@@ -27,6 +27,15 @@ const standaloneViewport = (win) => {
   return state
 }
 
+const duoViewport = (win) => {
+  const state = standaloneViewport(win)
+  Object.defineProperty(win.navigator, 'userAgent', { value: 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15' })
+  Object.defineProperty(win, 'devicePixelRatio', { value: 3 })
+  Object.defineProperty(win.screen, 'width', { value: 466 })
+  Object.defineProperty(win.screen, 'height', { value: 678 })
+  return state
+}
+
 const expectInlineLayout = (viewportHeight) => {
   editor().should('have.length', 1).should(($editor) => {
     expect($editor.closest('[role="dialog"]'), 'composer stays inline').to.have.length(0)
@@ -223,15 +232,7 @@ describe('Reply composer on touch screens', () => {
   it('keeps Quick send in the reply header and omits the macro shortcut on a narrow Duo PWA', () => {
     cy.viewport(374, 669)
     let state
-    openConversation('coarse', {
-      beforeLoad(win) {
-        state = standaloneViewport(win)
-        Object.defineProperty(win.navigator, 'userAgent', { value: 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15' })
-        Object.defineProperty(win, 'devicePixelRatio', { value: 3 })
-        Object.defineProperty(win.screen, 'width', { value: 466 })
-        Object.defineProperty(win.screen, 'height', { value: 678 })
-      }
-    })
+    openConversation('coarse', { beforeLoad(win) { state = duoViewport(win) } })
 
     cy.get('.reply-box-content button[aria-label="Apply macro"]').should('not.exist')
     const draft = 'Duo reply draft'
@@ -256,6 +257,42 @@ describe('Reply composer on touch screens', () => {
       expectInlineLayout(height)
     }
   })
+
+  for (const [mode, width, height] of [['folded', 382, 596], ['unfolded', 867, 669]]) {
+    it(`keeps the active line visible above a tall keyboard when the Duo is ${mode}`, () => {
+      cy.viewport(width, height)
+      let state
+      openConversation('coarse', { beforeLoad(win) { state = duoViewport(win) } })
+      editor().click('center', { scrollBehavior: false })
+        .type('First{enter}Second{enter}Third{enter}Last', { scrollBehavior: false })
+
+      const expectLine = (text) => editor().should('be.focused').should(($editor) => {
+        const node = $editor[0]
+        const body = node.closest('.reply-box-body').getBoundingClientRect()
+        expect(body.height, 'usable writing area').to.be.at.least(48)
+        expect(node.lastElementChild.textContent).to.equal(text)
+        // The editable node itself can be 48px tall but clipped by a zero-height parent.
+        const range = node.ownerDocument.createRange()
+        range.selectNodeContents(node.lastElementChild)
+        const line = range.getBoundingClientRect()
+        expect(line.top).to.be.at.least(body.top)
+        expect(line.bottom).to.be.at.most(body.bottom)
+        const hit = node.ownerDocument.elementFromPoint(line.left + line.width / 2, line.top + line.height / 2)
+        expect(node.contains(hit), 'typed text is not covered').to.eq(true)
+      })
+
+      cy.window().then((win) => {
+        state.viewport.height = 286
+        state.viewport.dispatchEvent(new win.Event('resize'))
+      })
+      sendButton().should(($button) => {
+        expect($button[0].getBoundingClientRect().bottom).to.be.at.most(286)
+      })
+      expectLine('Last')
+      cy.focused().type('{enter}Next', { scrollBehavior: false })
+      expectLine('Next')
+    })
+  }
 
   it('preserves the draft when manually entering fullscreen and returning inline', () => {
     cy.viewport(390, 700)

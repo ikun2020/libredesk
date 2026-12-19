@@ -25,6 +25,7 @@
 
 <script setup>
 import { ref, watch } from 'vue'
+import { useResizeObserver } from '@vueuse/core'
 import { EditorContent, BubbleMenu } from '@tiptap/vue-3'
 import { useTypingIndicator } from '@shared-ui/composables'
 import { useConversationStore } from '@main/stores/conversation'
@@ -45,6 +46,7 @@ const props = defineProps({
   showAI: { type: Boolean, default: true },
   disabled: { type: Boolean, default: false },
   sendOnEnter: { type: Boolean, default: false },
+  keepCaretVisibleOnResize: Boolean,
   enableMentions: { type: Boolean, default: false },
   getSuggestions: { type: Function, default: null },
   enableConversationReferences: { type: Boolean, default: false },
@@ -108,6 +110,24 @@ const { editor, extractMentions, focus } = useTextEditor({
   onBlur: stopTyping,
   onOtherFiles: (files) => emit('filesDropped', files)
 })
+
+// A keyboard or fold can resize the editor without a selection change. Scroll
+// only the editor, leaving the conversation and the page at their current offsets.
+useResizeObserver(
+  () => props.keepCaretVisibleOnResize ? editor.value?.view.dom : null,
+  () => {
+    const instance = editor.value
+    if (!instance || instance.isDestroyed) return
+    const { view } = instance
+    const { selection } = view.state
+    if (!view.hasFocus() || !selection.empty || view.dom.scrollHeight <= view.dom.clientHeight) return
+
+    const caret = view.coordsAtPos(selection.head)
+    const bounds = view.dom.getBoundingClientRect()
+    if (caret.bottom > bounds.bottom) view.dom.scrollTop += Math.ceil(caret.bottom - bounds.bottom)
+    else if (caret.top < bounds.top) view.dom.scrollTop -= Math.ceil(bounds.top - caret.top)
+  }
+)
 
 // Pointer-events alone still lets an already-focused editor take keystrokes.
 watch(
