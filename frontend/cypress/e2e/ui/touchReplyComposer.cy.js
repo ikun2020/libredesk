@@ -258,7 +258,7 @@ describe('Reply composer on touch screens', () => {
     }
   })
 
-  for (const [mode, width, height] of [['folded', 382, 596], ['unfolded', 867, 669]]) {
+  for (const [mode, width, height, keyboardHeight] of [['folded', 382, 678, 286], ['unfolded', 867, 587, 260]]) {
     it(`keeps the active line visible above a tall keyboard when the Duo is ${mode}`, () => {
       cy.viewport(width, height)
       let state
@@ -282,15 +282,26 @@ describe('Reply composer on touch screens', () => {
       })
 
       cy.window().then((win) => {
-        state.viewport.height = 286
+        state.viewport.height = keyboardHeight
         state.viewport.dispatchEvent(new win.Event('resize'))
       })
       sendButton().should(($button) => {
-        expect($button[0].getBoundingClientRect().bottom).to.be.at.most(286)
+        expect($button[0].getBoundingClientRect().bottom).to.be.at.most(keyboardHeight)
       })
       expectLine('Last')
       cy.focused().type('{enter}Next', { scrollBehavior: false })
       expectLine('Next')
+      if (mode === 'folded') {
+        cy.focused().blur()
+        cy.window().then((win) => {
+          state.viewport.height = 587
+          state.viewport.dispatchEvent(new win.Event('resize'))
+        })
+        cy.get('.app-shell').should(($shell) => {
+          expect($shell[0].getBoundingClientRect().height).to.eq(height)
+        })
+        editor().should('contain.text', 'Next')
+      }
     })
   }
 

@@ -276,6 +276,77 @@ describe('visual viewport height', () => {
     expect(pageTop()).toBe('0px')
   })
 
+  it.each([[382, 678], [466, 596], [669, 869]])(
+    'drops the previous display height on a %i by %i Duo without losing keyboard panning',
+    (width, fullHeight) => {
+      const { viewport, layoutWidth, layoutHeight } = unfoldedDuo()
+      mount()
+      vi.advanceTimersByTime(1000)
+      layoutWidth.mockReturnValue(width)
+      layoutHeight.mockReturnValue(fullHeight)
+      vi.stubGlobal('innerWidth', width)
+      vi.stubGlobal('innerHeight', fullHeight)
+      // The layout is already on the new screen. WebKit still reports landscape.
+      viewport.height = 587
+      window.dispatchEvent(new Event('resize'))
+      expect(height()).toBe(`${fullHeight}px`)
+
+      const input = document.createElement('textarea')
+      host.querySelector('.app-shell').append(input)
+      input.focus()
+      const pan = fullHeight - 260
+      Object.assign(viewport, { width, height: 260, pageTop: pan, offsetTop: pan })
+      viewport.dispatchEvent(new Event('resize'))
+      expect(height()).toBe('260px')
+      expect(pageTop()).toBe(`${pan}px`)
+      vi.advanceTimersByTime(1000)
+      input.blur()
+      expect(pageTop()).toBe(`${pan}px`)
+      // Dismissal can end without a final scroll or resize event.
+      Object.assign(viewport, { height: 587, pageTop: 0, offsetTop: 0 })
+      vi.advanceTimersByTime(750)
+      expect(height()).toBe(`${fullHeight}px`)
+      expect(pageTop()).toBe('0px')
+    }
+  )
+
+  it('accepts a short focused Duo layout without saving it as the full landscape height', () => {
+    const { viewport, layoutHeight } = unfoldedDuo()
+    mount()
+    const input = document.createElement('textarea')
+    host.querySelector('.app-shell').append(input)
+    input.focus()
+    for (const [reported, expected] of [[260, 260], [83, 669]]) {
+      layoutHeight.mockReturnValue(reported)
+      vi.stubGlobal('innerHeight', reported)
+      viewport.height = reported
+      window.dispatchEvent(new Event('resize'))
+      expect(height()).toBe(`${expected}px`)
+    }
+  })
+
+  it('tracks the settled Duo keyboard size without stretching a reduced native window', () => {
+    const { viewport, layoutHeight } = unfoldedDuo()
+    layoutHeight.mockReturnValue(587)
+    vi.stubGlobal('innerHeight', 587)
+    viewport.height = 587
+    mount()
+    const input = document.createElement('textarea')
+    host.querySelector('.app-shell').append(input)
+    input.focus()
+    vi.advanceTimersByTime(1000)
+    viewport.height = 337
+    viewport.dispatchEvent(new Event('resize'))
+    viewport.height = 260
+    vi.advanceTimersByTime(750)
+    expect(height()).toBe('260px')
+    expect(document.activeElement).toBe(input)
+    input.blur()
+    viewport.height = 587
+    vi.advanceTimersByTime(750)
+    expect(height()).toBe('587px')
+  })
+
   it('tracks an overlay keyboard without a layout viewport resize and releases its listeners', () => {
     const viewport = new EventTarget()
     Object.assign(viewport, { height: 700, scale: 1 })

@@ -119,21 +119,29 @@ export function useVisualViewportHeight () {
   }
 
   const getDuoHeight = visualHeight => {
+    if (!isStandaloneDuo()) return visualHeight
     const { clientWidth, clientHeight } = document.documentElement
-    if ((!isDuoInnerWidth(clientWidth) && !isDuoInnerWidth(window.innerWidth)) || !isStandaloneDuo()) {
+    if (isDuoInnerWidth(clientWidth)) {
+      // The app switcher can briefly collapse the landscape layout. Never
+      // carry its saved height over to the folded or portrait display.
+      if (!Number.isFinite(clientHeight) || clientHeight < MIN_DUO_WINDOW_HEIGHT) {
+        // A tall keyboard can also resize the layout itself. Honor that size
+        // only when both viewports agree, without replacing the full-size baseline.
+        const keyboardLayout = isEditable(document.activeElement) && viewport?.scale === 1 &&
+          matchesLayoutWidth() && clientHeight >= MIN_DUO_WINDOW_HEIGHT / 2 &&
+          Math.abs(visualHeight - clientHeight) < 1 && Math.abs(window.innerHeight - clientHeight) < 1
+        return keyboardLayout ? clientHeight : lastDuoLayoutHeight
+      }
+      lastDuoLayoutHeight = clientHeight
+    } else if (!clientWidth || !clientHeight) {
       return visualHeight
     }
 
-    // The app switcher can report a nearly closed window while the Duo is unfolded.
-    // Keep the last usable layout during that transition, so the editor cannot collapse.
-    if (!Number.isFinite(clientHeight) || clientHeight < MIN_DUO_WINDOW_HEIGHT) return lastDuoLayoutHeight
-    lastDuoLayoutHeight = clientHeight
-
-    // A short visual viewport is only useful to this layout during keyboard avoidance.
-    // Even then, discard extreme heights and measurements from the other screen.
+    // Either display can retain the other one's visual height after folding.
+    // Only follow a shorter viewport while editing or during real keyboard pan.
     const followsKeyboard = viewport?.scale === 1 && matchesLayoutWidth() &&
       visualHeight >= clientHeight / 4 && visualHeight < clientHeight &&
-      (isEditable(document.activeElement) || keyboardTop > 0)
+      (isEditable(document.activeElement) || (keyboardTop > 0 && viewport.pageTop > 0))
     return followsKeyboard ? visualHeight : clientHeight
   }
 
@@ -195,6 +203,13 @@ export function useVisualViewportHeight () {
     resume()
   }
 
+  // On Duo the last keyboard animation frame can change the viewport silently.
+  // Reuse the bounded, cancellable measurements used for orientation changes.
+  const onKeyboardChange = () => {
+    if (isStandaloneDuo()) resume()
+    else update()
+  }
+
   const cancelDuoFit = () => {
     window.clearTimeout(fitTimer)
     fitTimer = null
@@ -204,7 +219,7 @@ export function useVisualViewportHeight () {
 
   onMounted(() => {
     resume()
-    viewport?.addEventListener('resize', update)
+    viewport?.addEventListener('resize', onKeyboardChange)
     viewport?.addEventListener('scroll', update)
     window.addEventListener('resize', resume)
     window.addEventListener('pageshow', resume)
@@ -212,14 +227,14 @@ export function useVisualViewportHeight () {
     window.addEventListener('focus', resume)
     window.addEventListener('orientationchange', resume)
     document.addEventListener('visibilitychange', onVisibilityChange)
-    document.addEventListener('focusin', update)
-    document.addEventListener('focusout', update)
+    document.addEventListener('focusin', onKeyboardChange)
+    document.addEventListener('focusout', onKeyboardChange)
   })
 
   onUnmounted(() => {
     cancelRestore()
     cancelDuoFit()
-    viewport?.removeEventListener('resize', update)
+    viewport?.removeEventListener('resize', onKeyboardChange)
     viewport?.removeEventListener('scroll', update)
     window.removeEventListener('resize', resume)
     window.removeEventListener('pageshow', resume)
@@ -227,8 +242,8 @@ export function useVisualViewportHeight () {
     window.removeEventListener('focus', resume)
     window.removeEventListener('orientationchange', resume)
     document.removeEventListener('visibilitychange', onVisibilityChange)
-    document.removeEventListener('focusin', update)
-    document.removeEventListener('focusout', update)
+    document.removeEventListener('focusin', onKeyboardChange)
+    document.removeEventListener('focusout', onKeyboardChange)
     if (previousHeight) rootStyle.setProperty(property, previousHeight)
     else rootStyle.removeProperty(property)
     if (previousTop) rootStyle.setProperty(topProperty, previousTop)
