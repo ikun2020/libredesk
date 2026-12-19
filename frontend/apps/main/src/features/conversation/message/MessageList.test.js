@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, reactive, ref } from 'vue'
 import mitt from 'mitt'
+import { EMITTER_EVENTS } from '@main/constants/emitterEvents'
 import MessageList from './MessageList.vue'
 
 let store, route, app, host, observers
@@ -69,6 +70,87 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   vi.useRealTimers()
+})
+
+const mountScrollableThread = async () => {
+  await mount()
+  const content = host.querySelector('.history-content')
+  const thread = content.parentElement
+  let top = 1000
+  Object.defineProperties(thread, {
+    clientHeight: { value: 400 },
+    scrollHeight: { value: 1400 },
+    scrollTop: { get: () => top, set: value => { top = Math.min(value, 1000) } }
+  })
+  const scroll = value => {
+    thread.scrollTop = value
+    thread.dispatchEvent(new Event('scroll'))
+  }
+  scroll(1000)
+  return { thread, scroll, resize: () => {
+    for (const observer of observers) {
+      if (observer.targets.has(content)) observer.measure(content, 500, 1400)
+    }
+  } }
+}
+
+it('respects a small scroll while typing, messages and media change, then follows the bottom again', async () => {
+  const { thread, scroll, resize } = await mountScrollableThread()
+  scroll(936)
+  store.conversation.isTyping = true
+  await nextTick()
+  await nextTick()
+  expect(thread.scrollTop).toBe(936)
+
+  // Contacts and agents have separate ID spaces.
+  app.config.globalProperties.emitter.emit(EMITTER_EVENTS.NEW_MESSAGE, {
+    conversation_uuid: 'conversation', message: { ...makeMessage(81), sender_id: 7 }
+  })
+  resize()
+  expect(thread.scrollTop).toBe(936)
+
+  scroll(999.5)
+  resize()
+  expect(thread.scrollTop).toBe(1000)
+})
+
+it('loads history after a refresh ends at the top, and allows another wheel attempt after a failure', async () => {
+  const { thread, scroll } = await mountScrollableThread()
+  store.currentConversationHasMoreMessages = true
+  store.messages.data = { getLastFetchedPage: () => 1 }
+  store.fetchNextMessages = vi.fn().mockResolvedValue(undefined)
+  store.messages.fetchingLatest = true
+  await nextTick()
+  scroll(0)
+  expect(store.fetchNextMessages).not.toHaveBeenCalled()
+  store.messages.fetchingLatest = false
+  await vi.advanceTimersByTimeAsync(100)
+  expect(store.fetchNextMessages).toHaveBeenCalledTimes(1)
+  thread.dispatchEvent(new WheelEvent('wheel', { deltaY: -60, ctrlKey: true }))
+  expect(store.fetchNextMessages).toHaveBeenCalledTimes(1)
+  thread.dispatchEvent(new WheelEvent('wheel', { deltaY: -60 }))
+  thread.dispatchEvent(new WheelEvent('wheel', { deltaY: -60 }))
+  expect(store.fetchNextMessages).toHaveBeenCalledTimes(2)
+  await nextTick()
+})
+
+it('preserves movement made while the older page is in flight', async () => {
+  const { thread, scroll } = await mountScrollableThread()
+  store.currentConversationHasMoreMessages = true
+  store.messages.data = { getLastFetchedPage: () => 1 }
+  let finish
+  store.fetchNextMessages = vi.fn(() => new Promise(resolve => { finish = resolve }))
+  const anchor = rows()[0]
+  let offset = 50
+  Object.defineProperty(anchor, 'offsetTop', { get: () => offset })
+  anchor.getBoundingClientRect = () => ({ top: offset - thread.scrollTop, bottom: offset + 50 - thread.scrollTop })
+  scroll(36)
+  scroll(0)
+  offset += 500
+  finish()
+  await vi.advanceTimersByTimeAsync(50)
+  expect(thread.scrollTop).toBe(500)
+  expect(store.fetchNextMessages).toHaveBeenCalledOnce()
 })
 
 it('uses actual offscreen heights, remeasures after rotation or edits, and excludes media and recent rows', async () => {

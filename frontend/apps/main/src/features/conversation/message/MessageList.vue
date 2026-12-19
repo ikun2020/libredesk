@@ -1,6 +1,11 @@
 <template>
   <div class="flex flex-col relative h-full">
-    <div ref="threadEl" class="flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]" @scroll="handleScroll">
+    <div
+      ref="threadEl"
+      class="flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none]"
+      @scroll="handleScroll"
+      @wheel.passive="handleWheel"
+    >
       <div ref="contentEl" class="history-content min-h-full px-4 pb-10 relative">
         <div
           v-if="conversationStore.messages.errorMessage && conversationStore.messages.errorUUID === conversationStore.current?.uuid"
@@ -169,12 +174,12 @@ const assignToSelf = () => {
 
 const { hasUserScrolled, scrollToBottom, scrollToOffset, handleScroll: handleStickyScroll } =
   useStickyScroll(threadEl, contentEl, {
+    tolerance: 1, // Allow fractional pixels, but respect even a small upward scroll.
     skipAutoScroll: () => loadingOlder.value,
     onArriveBottom: () => { unReadMessages.value = 0 }
   })
 
-const handleScroll = () => {
-  handleStickyScroll()
+const requestHistoryNearTop = () => {
   if (
     openScrollDone &&
     readReady.value &&
@@ -182,6 +187,16 @@ const handleScroll = () => {
   ) {
     loadMore()
   }
+}
+
+const handleScroll = () => {
+  handleStickyScroll()
+  requestHistoryNearTop()
+}
+
+const handleWheel = (event) => {
+  // No scroll event fires at the upper boundary. Allow a retry after a failed page.
+  if (event.deltaY < 0 && !event.ctrlKey && event.currentTarget.scrollTop <= 0) requestHistoryNearTop()
 }
 
 const handleScrollToBottom = () => {
@@ -224,10 +239,9 @@ const applyOpenScroll = () => {
 const newMessageHandler = (data) => {
   if (data.conversation_uuid !== conversationStore.current.uuid) return
   const message = data.message
-  if (message?.sender_id === userStore.userID) {
+  if (message?.type === 'outgoing' && message.sender_id === userStore.userID) {
     hasUserScrolled.value = false
     if (
-      message.type === 'outgoing' &&
       !message.private &&
       !conversationStore.current.assigned_user_id &&
       canAssignAgent.value
@@ -292,8 +306,9 @@ watch(
 watch(
   () => conversationStore.conversation.isTyping,
   (isTyping) => {
-    if (isTyping && !hasUserScrolled.value) nextTick(scrollToBottom)
-  }
+    if (isTyping && !hasUserScrolled.value && !loadingOlder.value) scrollToBottom()
+  },
+  { flush: 'post' }
 )
 
 const GROUP_WINDOW_MS = 60_000
@@ -335,20 +350,17 @@ const loadMore = async () => {
   const anchor = [...thread.querySelectorAll('[data-message-uuid]')].find(
     element => element.getBoundingClientRect().bottom > threadTop
   )
-  const anchorTop = anchor?.getBoundingClientRect().top
+  const anchorTop = anchor?.offsetTop
   const prevHeight = thread.scrollHeight
-  const prevTop = thread.scrollTop
   hasUserScrolled.value = true
   loadingOlder.value = true
   try {
     await conversationStore.fetchNextMessages()
     await nextTick()
     if (conversationUUID !== conversationStore.current?.uuid || thread !== threadEl.value) return
-    if (anchor?.isConnected) {
-      scrollToOffset(thread.scrollTop + anchor.getBoundingClientRect().top - anchorTop)
-    } else {
-      scrollToOffset(thread.scrollHeight - prevHeight + prevTop)
-    }
+    // Compensate for inserted rows only. Keep any scrolling during the request.
+    const addedHeight = anchor?.isConnected ? anchor.offsetTop - anchorTop : thread.scrollHeight - prevHeight
+    scrollToOffset(thread.scrollTop + addedHeight)
     if (thread.scrollHeight <= thread.clientHeight) hasUserScrolled.value = false
   } finally {
     loadingOlder.value = false
@@ -374,6 +386,11 @@ watch(threadHeight, (height) => {
 }, { flush: 'post' })
 
 watch([threadHeight, readReady, () => conversationStore.messages.fetchingLatest], fillShortThread, { flush: 'post' })
+
+// The user can reach the top while recent messages are syncing and loadMore is blocked.
+watch(() => conversationStore.messages.fetchingLatest, (fetching) => {
+  if (!fetching && hasUserScrolled.value) requestHistoryNearTop()
+}, { flush: 'post' })
 
 // Reuse each date across appends while tracking workspace time-zone changes.
 const messageDays = new WeakMap()
